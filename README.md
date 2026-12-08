@@ -6,13 +6,21 @@ Paired mirrors your phone in a rounded, borderless window you control with your 
 
 Not affiliated with Apple or Google.
 
+<p align="center">
+  <img src="docs/call-incoming.png" width="430" alt="Incoming call banner on the Mac: caller name, number type and number, with Decline and Accept buttons">
+  <img src="docs/call-active.png" width="430" alt="In-call banner with a timer and an End button">
+</p>
+<p align="center"><sub>Calls ring on your Mac with a Liquid Glass banner (demo caller shown).</sub></p>
+<p align="center"><img src="docs/welcome.png" width="420" alt="Welcome to Paired: the first-launch setup window"></p>
+<p align="center"><sub>A short setup on first launch connects your phone and switches everything on.</sub></p>
+
 ## Features
 
 | | |
 |---|---|
-| **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac. Works over USB or wirelessly. Like iPhone Mirroring, it takes turns with the phone: pick up the phone and the Mac pauses; lock it and the Mac continues. |
-| **Notifications** | Phone notifications appear on the Mac, grouped by app. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
-| **Calls** | The Mac rings with an incoming-call banner (Answer / Decline), then shows an in-call panel. Call from the Mac with **Call a Number…** or by clicking any phone number. The caller's voice can play on the Mac (see Limits). Missed calls become notifications. |
+| **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac, levelled up to a normal volume (Settings → Louder Phone Sound). Works over USB or wirelessly; over Wi-Fi the video goes straight to the Mac instead of through adb, for much less lag. Like iPhone Mirroring, it takes turns with the phone: pick up the phone and the Mac pauses; lock it and the Mac continues. |
+| **Notifications** | Phone notifications appear on the Mac within about a second, grouped by app. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
+| **Calls** | Your Mac rings with the iPhone ringtone and a Liquid Glass call banner (name, number type and number, contact photo, Decline / Accept). The phone goes quiet while the Mac rings. Drag the banner anywhere; it remembers where. Hear the caller on the Mac (see Limits). Call from the Mac with **Call a Number…** or by clicking any phone number. Missed calls become notifications. |
 | **Universal Clipboard** | Copy on one, paste on the other, in both directions. |
 | **Sharing** | Drag files onto the window to send them to the phone (APKs install). **Import Recent Photos**. **Take Photo with Phone** puts the photo on the Mac clipboard. |
 | **Handoff** | **Open This Page on Phone** sends the page from Safari, Chrome, Brave, Edge, Arc or Vivaldi. |
@@ -25,14 +33,15 @@ Not affiliated with Apple or Google.
 
 ## Requirements
 
-- Apple silicon Mac, macOS 14 or later
-- Android 11 or later with **USB debugging** on (Settings → About → tap Build number 7 times → Developer options)
+- Apple silicon Mac, macOS 12 Monterey or later
+- Android 10 or later (phone sound on the Mac needs Android 11 or later) with **USB debugging** on (Settings → About → tap Build number 7 times → Developer options)
 - [Homebrew](https://brew.sh) with:
   ```
   brew install scrcpy android-platform-tools
   ```
   Paired uses the scrcpy server that Homebrew installs. Nothing is downloaded at run time.
-- Optional: [Tailscale](https://tailscale.com) on both devices, to use the phone away from the cable and your Wi-Fi. Paired finds your phone on your own Tailscale account even if its address changes, and checks the phone's serial number before connecting.
+- Wireless without extra software: plug the phone in once, then it works on the same Wi-Fi as the Mac, or with the Mac on the phone's hotspot. Paired finds the phone on the local network even when its address changes, and checks the phone's serial number before connecting.
+- Optional: [Tailscale](https://tailscale.com) on both devices, to use the phone away from the cable and your Wi-Fi (for example on mobile data). Paired finds your phone on your own Tailscale account even if its address changes, and checks the phone's serial number before connecting.
 
 ## Install
 
@@ -41,10 +50,16 @@ Not affiliated with Apple or Google.
    ```
    xattr -dr com.apple.quarantine /Applications/Paired.app
    ```
-3. Plug your phone in, open Paired, and tap **Allow** on the phone's USB debugging prompt.
+3. Open Paired. A short setup walks you through plugging in your phone (tap **Allow** on its USB debugging prompt) and switches everything on.
 4. For Bluetooth proximity, pair the phone with the Mac in System Settings → Bluetooth.
 
 Check the download against the SHA-256 in the release notes: `shasum -a 256 Paired-*.dmg`.
+
+## Updates
+
+Paired checks GitHub for new versions at launch and every few hours. When one is out, a small blue dot appears on the menu bar icon and you get a notification; choose **Update Now** (or **Update to Paired …** in the menu) and Paired downloads it, checks it against the SHA-256 in the release notes, replaces itself and reopens. You can also choose **Check for Updates…**, or turn automatic checks off in Settings.
+
+Versions before 1.1.0 can't update themselves: download the latest DMG once from [Releases](../../releases).
 
 ## Build from source
 
@@ -56,9 +71,16 @@ Check the download against the SHA-256 in the release notes: `shasum -a 256 Pair
 
 Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 
+`relay/` holds the small phone-side relay that carries video, sound and touches directly over Wi-Fi (instead of through adb). Its compiled `paired-relay.dex` is committed, so building Paired doesn't need Java; to rebuild it from `PairedRelay.java`, run `relay/build.sh` (needs a JDK and Android's `d8`).
+
 ## Security and privacy
 
-- Everything stays between your Mac and your phone. Paired has no server, no analytics and makes no network requests of its own (Find My opens Google's page in your browser).
+- Everything stays between your Mac and your phone. Paired has no server and no analytics. Apart from your own phone, it only contacts GitHub to check for and download updates (sending nothing but its version number); Find My opens Google's page in your browser.
+- **Updates are verified.** Paired installs an update only if the download matches the SHA-256 published in the release notes and contains Paired itself.
+- **Pairing secret.** While the phone is plugged in, Paired stores a random secret in a file only the phone's debugging shell can read. Every wireless connection must match it, so another device can't pose as your phone.
+- **Finding the phone on Wi-Fi** (without Tailscale): Paired checks the local network for the phone only on networks where it has seen your phone before, and never retries a device that isn't yours.
+- **Direct Wi-Fi channel.** For mirroring and call audio, a small relay on the phone accepts connections only with a one-time secret made for that session, stops listening after 30 seconds, and exits when the session ends.
+- Like iPhone Mirroring, locking your Mac (or its screen sleeping) ends mirroring, so the phone can lock itself.
 - Paired talks to the phone through `adb`. When the phone is plugged in, Paired turns on **wireless debugging on port 5555** so it can reach the phone without the cable. Only computers you've approved on the phone (RSA key prompt) can connect, but the port is open on every network the phone joins. Restarting the phone turns it off; plugging it into the Mac turns it back on. If you don't want this, don't use Paired on untrusted networks, or turn off USB debugging when you're done.
 - Notification text is read from the phone over `adb` and shown only as local Mac notifications. Turn off **Show Message Previews** in the menu bar to hide message text.
 - Logs in `~/Library/Logs/Paired*.log` contain connection events and counts, not notification content.

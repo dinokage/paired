@@ -6,10 +6,13 @@ import AppKit
 import CryptoKit
 import AVFoundation
 import CoreMedia
+import QuartzCore
 import UserNotifications
 
-let ADB = "/opt/homebrew/bin/adb"
-let SERVER_JAR = "/opt/homebrew/share/scrcpy/scrcpy-server"
+// Homebrew lives in /opt/homebrew on Apple silicon and /usr/local on Intel Macs.
+let BREW = ["/opt/homebrew", "/usr/local"].first { FileManager.default.isExecutableFile(atPath: $0 + "/bin/adb") } ?? "/opt/homebrew"
+let ADB = BREW + "/bin/adb"
+let SERVER_JAR = BREW + "/share/scrcpy/scrcpy-server"
 
 // MARK: - Shared state for the SwiftUI parts
 
@@ -86,7 +89,7 @@ struct TitleBar: View {
 
 final class Conn {
     let fd: Int32
-    init?(port: UInt16) {
+    init?(port: UInt16, host: String = "127.0.0.1") {
         fd = socket(AF_INET, SOCK_STREAM, 0)
         if fd < 0 { return nil }
         var one: Int32 = 1
@@ -95,7 +98,7 @@ final class Conn {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr.s_addr = inet_addr(host)
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
@@ -223,10 +226,23 @@ final class Audio {
         return AVAudioFormat(streamDescription: &d)
     }()
     private var aac: AVAudioConverter?
+    private var boostEnabled = Audio.boostOn
+    private var gain: Float = 4, envelope: Float = 0
+    static var boostOn: Bool {
+        get { UserDefaults.standard.object(forKey: "soundBoost") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "soundBoost") }
+    }
+    func setBoost(_ on: Bool) { boostEnabled = on }
 
     init() {
         engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
+        // A limiter after the level boost below, so loud parts never distort.
+        let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+            componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+        engine.attach(limiter)
+        engine.connect(player, to: limiter, format: format)
+        engine.connect(limiter, to: engine.mainMixerNode, format: format)
         try? engine.start()
         player.play()
     }
@@ -258,7 +274,26 @@ final class Audio {
         schedule(out)
     }
 
+    // Android hands over phone audio far quieter than it plays (about 28 dB down in testing, whatever the phone's
+    // volume). Level it automatically: raise quiet sound towards a normal level (at most +32 dB), back off at once
+    // when it gets loud, and never pump up silence. The limiter in the engine catches anything left over.
+    private func level(_ buf: AVAudioPCMBuffer) {
+        guard boostEnabled, let ch = buf.floatChannelData else { return }
+        let n = Int(buf.frameLength), channels = Int(buf.format.channelCount)
+        var peak: Float = 0
+        for c in 0 ..< channels { for i in 0 ..< n { peak = max(peak, abs(ch[c][i])) } }
+        envelope = max(peak, envelope * 0.997)                       // slow release, instant attack
+        if envelope > 0.003 {                                        // not silence
+            let target = min(40, 0.6 / envelope)                     // aim for peaks around 60 %, max +32 dB
+            gain = target < gain ? target : gain + (target - gain) * 0.02
+        } else {
+            gain += (4 - gain) * 0.05                                // in silence, settle back so hiss isn't boosted
+        }
+        for c in 0 ..< channels { for i in 0 ..< n { ch[c][i] *= gain } }
+    }
+
     private func schedule(_ buf: AVAudioPCMBuffer) {
+        level(buf)
         lock.lock(); queued += 1; lock.unlock()
         player.scheduleBuffer(buf) { [weak self] in
             guard let self else { return }
@@ -303,6 +338,7 @@ final class Session {
     var onEnd: (() -> Void)?
     var onClipboard: ((String) -> Void)?
     private var ended = false
+    private(set) var frames = 0
 
     let wireless: Bool
     let controlOnly: Bool
@@ -372,28 +408,165 @@ final class Session {
         }
     }
 
+    // Phones listening for adb on this Mac's own network: for people without Tailscale, and for when the phone's
+    // Wi-Fi address changed (or the Mac is on the phone's hotspot). Callers must still check the serial.
+    private static var lastScan = Date.distantPast
+    private static let scanLock = NSLock()
+    static var rejected = Set<String>()          // hosts that weren't our phone: never try them again (guarded by scanLock)
+    static func netKey(_ addr: UInt32, _ mask: UInt32) -> String { "\(addr & mask)/\(mask)" }
+    static func lanPhones() -> [String] {
+        // Only on networks where the phone has been seen (no adb-connecting to strangers' TVs on other Wi-Fi),
+        // only one scan at a time, at most every 20 s.
+        guard let net = Companion.macSubnet(),
+              (UserDefaults.standard.stringArray(forKey: "phoneNets") ?? []).contains(netKey(net.addr, net.mask)),
+              scanLock.try() else { return [] }
+        defer { scanLock.unlock() }
+        guard Date().timeIntervalSince(lastScan) > 20 else { return [] }
+        lastScan = Date()
+        let mask = net.mask | 0xFFFF_FC00            // at most a /22 (about 1,000 addresses)
+        let base = net.addr & mask, size = Int(~mask)
+        guard size > 1 else { return [] }
+        let hosts = (1 ..< size).map { base + UInt32($0) }.filter { $0 != net.addr }
+        var open: [String] = []
+        // Fastest: the phone's Wi-Fi hardware address in the Mac's ARP table (learned while connected). An idle
+        // phone's Wi-Fi power saving can make it answer too slowly for a quick port scan, but ARP still knows it.
+        var found = arpPhones()
+        if found.isEmpty {
+            for start in stride(from: 0, to: hosts.count, by: 64) {   // 64 sockets at a time: well under the fd limit
+                open += probe(Array(hosts[start ..< min(start + 64, hosts.count)]), port: 5555, timeoutMs: 600)
+            }
+            usleep(500_000)                                           // late ARP replies from the scan land here
+            found = arpPhones() + open
+        }
+        var seen = Set<String>()
+        return found.filter { !rejected.contains($0) && seen.insert($0).inserted }
+    }
+
+    // IPs in the Mac's ARP table whose hardware address is one we've seen the phone use.
+    static func arpPhones() -> [String] {
+        let macs = Set(UserDefaults.standard.stringArray(forKey: "phoneMACs") ?? [])
+        guard !macs.isEmpty else { return [] }
+        return arpTable().filter { macs.contains($0.mac) }.map(\.ip)
+    }
+    static func arpTable() -> [(ip: String, mac: String)] {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/arp")
+        p.arguments = ["-an"]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return [] }
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        // "? (192.0.2.42) at 00:00:5e:00:53:01 on en0 ifscope [ethernet]"
+        return text.split(separator: "\n").compactMap { line in
+            let f = line.split(separator: " ")
+            guard f.count > 3, f[2] == "at", f[1].hasPrefix("("), f[3].contains(":") else { return nil }
+            let ip = String(f[1].dropFirst().dropLast())
+            let mac = f[3].split(separator: ":").map { $0.count == 1 ? "0" + $0 : String($0) }.joined(separator: ":")
+            return (ip, mac)
+        }
+    }
+    // Remember the phone's Wi-Fi hardware address on this network (Android keeps one per network).
+    static func learnMAC(ip: String) {
+        _ = adbPing(ip)
+        guard let mac = arpTable().first(where: { $0.ip == ip })?.mac, mac != "ff:ff:ff:ff:ff:ff" else { return }
+        var macs = UserDefaults.standard.stringArray(forKey: "phoneMACs") ?? []
+        if !macs.contains(mac) { macs = Array(([mac] + macs).prefix(8)); UserDefaults.standard.set(macs, forKey: "phoneMACs") }
+    }
+    private static func adbPing(_ ip: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/sbin/ping")
+        p.arguments = ["-c", "1", "-t", "2", ip]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    // Non-blocking connect to many hosts at once; returns those that accept within the timeout.
+    private static func probe(_ hosts: [UInt32], port: UInt16, timeoutMs: Int32) -> [String] {
+        var fds: [pollfd] = [], addrs: [UInt32] = []
+        for h in hosts {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { continue }
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            var a = sockaddr_in()
+            a.sin_family = sa_family_t(AF_INET)
+            a.sin_port = port.bigEndian
+            a.sin_addr.s_addr = h.bigEndian
+            let r = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            if r == 0 || errno == EINPROGRESS {
+                fds.append(pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)); addrs.append(h)
+            } else { close(fd) }
+        }
+        defer { for f in fds { close(f.fd) } }
+        var open: [UInt32] = []
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while fds.contains(where: { $0.events != 0 }) {
+            let left = Int32(deadline.timeIntervalSinceNow * 1000)
+            if left <= 0 { break }
+            for i in fds.indices { fds[i].revents = 0 }
+            guard poll(&fds, nfds_t(fds.count), left) > 0 else { break }
+            for i in fds.indices where fds[i].events != 0 && fds[i].revents != 0 {
+                var err: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fds[i].fd, SOL_SOCKET, SO_ERROR, &err, &len)
+                if err == 0 { open.append(addrs[i]) }
+                fds[i].events = 0           // done with this one (poll ignores fds with no events)
+            }
+        }
+        return open.map { h in [24, 16, 8, 0].map { String((h >> UInt32($0)) & 0xff) }.joined(separator: ".") }
+    }
+
+
     // Connect to a wireless address and make sure it's the same phone we've paired with before.
     static func connectVerified(_ ip: String, known: [String]) -> String? {
         let serial = "\(ip):5555"
-        // adb connect waits ~75 s on an address that's gone; check the port answers within 2 s first.
+        // adb connect waits ~75 s on an address that's gone; check the port answers within 3 s first.
         let probe = Process()
         probe.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
-        probe.arguments = ["-z", "-G", "2", ip, "5555"]
+        probe.arguments = ["-z", "-G", "3", ip, "5555"]   // 3 s: an idle phone's Wi-Fi can be slow to answer
         probe.standardOutput = FileHandle.nullDevice
         probe.standardError = FileHandle.nullDevice
         guard (try? probe.run()) != nil else { return nil }
         probe.waitUntilExit()
         guard probe.terminationStatus == 0 else { return nil }
-        guard adb(["connect", serial]).contains("connected to"), adb(["-s", serial, "get-state"]) == "device" else {
-            _ = adb(["disconnect", serial]); return nil
+        // A dropped Wi-Fi link leaves adb showing the phone "offline": drop it and connect afresh.
+        if adb(["-s", serial, "get-state"], timeout: 5) == "offline" { _ = adb(["disconnect", serial]) }
+        guard adb(["connect", serial]).contains("connected to") else { return nil }
+        let state = adb(["-s", serial, "get-state"], timeout: 8)
+        guard state == "device" else {
+            _ = adb(["disconnect", serial])
+            if state.contains("unauthorized") { reject(ip) }   // someone else's device: don't keep asking it
+            return nil
         }
-        if !known.contains(ip) {
-            let id = adb(["-s", serial, "shell", "getprop", "ro.serialno"])
-            guard let saved = UserDefaults.standard.string(forKey: "phoneSerial"), !id.isEmpty, id == saved else {
-                _ = adb(["disconnect", serial]); return nil
-            }
-        }
+        guard verifyIdentity(serial) else { _ = adb(["disconnect", serial]); reject(ip); return nil }
         return serial
+    }
+
+    private static func reject(_ ip: String) { scanLock.lock(); rejected.insert(ip); scanLock.unlock() }
+
+    // Is this our phone? A random secret is written to a shell-only file on the phone while it's plugged in
+    // (the serial number alone isn't secret). Phones paired before this existed fall back to the serial once
+    // and get a secret then.
+    static let tokenPath = "/data/local/tmp/.paired-id"
+    static func verifyIdentity(_ serial: String) -> Bool {
+        let onPhone = adb(["-s", serial, "shell", "cat \(tokenPath) 2>/dev/null"])
+        if let saved = UserDefaults.standard.string(forKey: "phoneToken") { return !onPhone.isEmpty && onPhone == saved }
+        let id = adb(["-s", serial, "shell", "getprop", "ro.serialno"])
+        guard let known = UserDefaults.standard.string(forKey: "phoneSerial"), !id.isEmpty, id == known else { return false }
+        establishToken(serial)
+        return true
+    }
+    static func establishToken(_ serial: String) {
+        var t = adb(["-s", serial, "shell", "cat \(tokenPath) 2>/dev/null"])
+        if t.count < 32 {
+            t = UUID().uuidString + UUID().uuidString
+            _ = adb(["-s", serial, "shell", "umask 077; echo \(t) > \(tokenPath)"])
+            guard adb(["-s", serial, "shell", "cat \(tokenPath) 2>/dev/null"]) == t else { return }
+        }
+        UserDefaults.standard.set(t, forKey: "phoneToken")
     }
 
     static func md5(_ path: String) -> String {
@@ -401,9 +574,67 @@ final class Session {
         return Insecure.MD5.hash(data: d).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func serverVersion() -> String {
+    // MARK: direct Wi-Fi channel (see relay/PairedRelay.java)
+    // Over Wi-Fi, adb waits for an acknowledgement after every packet, so each hiccup stalls the picture. The relay
+    // lets the Mac connect straight to the phone; adb only starts things. Falls back to adb if anything fails.
+    private var relayHost: String?
+    private var relayPort: UInt16 = 0
+    private var relaySecret = ""
+    private var relayProcess: Process?
+    static var relayChecked = Set<String>()
+
+    private func startRelay(socketName: String, connections: Int) {
+        guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex"),
+              let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host) else { return }
+        let remote = "/data/local/tmp/paired-relay.dex"
+        Session.serverLock.lock(); let checked = Session.relayChecked.contains(serial); Session.serverLock.unlock()
+        if !checked {
+            let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
+            if remoteSum != Session.md5(dex) { _ = Session.adb(["-s", serial, "push", dex, remote], timeout: 60) }
+            Session.serverLock.lock(); Session.relayChecked.insert(serial); Session.serverLock.unlock()
+        }
+        let port = UInt16.random(in: 30000 ... 39999)
+        let secret = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
         let p = Process(), out = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/scrcpy")
+        p.executableURL = URL(fileURLWithPath: ADB)
+        p.arguments = ["-s", serial, "shell", "CLASSPATH=\(remote) app_process / PairedRelay \(port) \(secret) \(socketName) \(connections)"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let ready = DispatchSemaphore(value: 0)
+        out.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            if String(decoding: d, as: UTF8.self).contains("READY") { ready.signal() }
+        }
+        guard (try? p.run()) != nil else { return }
+        relayProcess = p
+        guard ready.wait(timeout: .now() + 4) == .success else { clog("direct Wi-Fi channel unavailable; using adb"); return }
+        relayHost = host; relayPort = port; relaySecret = secret
+        clog("direct Wi-Fi channel: on")
+    }
+
+    // One connection to the phone's server: direct (with this session's secret) when the relay is up, else via adb.
+    private func stream() -> Conn? {
+        guard let host = relayHost else { return Conn(port: port) }
+        guard let c = Conn(port: relayPort, host: host) else { return nil }
+        c.write(Data((relaySecret + "\n").utf8))
+        return c
+    }
+
+    static func ipv4OK(_ s: String) -> Bool { s.split(separator: ".").count == 4 && s.split(separator: ".").allSatisfy { UInt8($0) != nil } }
+
+    static var serverChecked = Set<String>()
+    static let serverLock = NSLock()
+    private static var cachedVersion = ""
+    static func serverVersion() -> String {
+        if !cachedVersion.isEmpty { return cachedVersion }
+        cachedVersion = readServerVersion()
+        return cachedVersion
+    }
+    private static func readServerVersion() -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: BREW + "/bin/scrcpy")
         p.arguments = ["--version"]
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -419,14 +650,29 @@ final class Session {
             throw NSError(domain: "Paired", code: 1, userInfo: [NSLocalizedDescriptionKey: "scrcpy is not installed.\nRun: brew install scrcpy"])
         }
         let remote = "/data/local/tmp/paired-server.jar"
+        // We raise the screen timeout while mirroring (see below) and the server restores it afterwards. If a quick
+        // restart ever found our 30 minutes still set, put the user's own value back first.
+        if !controlOnly && audioSource == nil {
+            let cur = Session.adb(["-s", serial, "shell", "settings", "get", "system", "screen_off_timeout"])
+            if cur == "1800000", let saved = UserDefaults.standard.string(forKey: "phoneScreenTimeout") {
+                _ = Session.adb(["-s", serial, "shell", "settings", "put", "system", "screen_off_timeout", saved])
+            } else if Int(cur) != nil {
+                UserDefaults.standard.set(cur, forKey: "phoneScreenTimeout")
+            }
+        }
         // Only upload the phone-side server when it changed (saves seconds on slow links).
-        let localSum = Session.md5(SERVER_JAR)
-        let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
-        if localSum.isEmpty || localSum != remoteSum {
-            _ = Session.adb(["-s", serial, "push", SERVER_JAR, remote], timeout: 180)
+        // Checked once per phone per run (calls need to start fast).
+        if !Session.serverChecked.contains(serial) {
+            let localSum = Session.md5(SERVER_JAR)
+            let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
+            if localSum.isEmpty || localSum != remoteSum {
+                _ = Session.adb(["-s", serial, "push", SERVER_JAR, remote], timeout: 180)
+            }
+            Session.serverLock.lock(); Session.serverChecked.insert(serial); Session.serverLock.unlock()
         }
         let socketName = String(format: "scrcpy_%08x", scid)
         _ = Session.adb(["-s", serial, "forward", "tcp:\(port)", "localabstract:\(socketName)"])
+        if wireless { startRelay(socketName: socketName, connections: audioSource != nil || controlOnly ? 1 : 3) }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ADB)
@@ -444,7 +690,10 @@ final class Session {
             let (size, rate, fps) = !wireless ? (1920, 8_000_000, 60) : slow ? (960, 1_500_000, 30) : (1280, 4_000_000, 60)
             if slow { clog("slow link to phone: using the light stream") }
             args += ["video_codec=h264", "max_size=\(size)", "max_fps=\(fps)", "video_bit_rate=\(rate)", "audio=true",
-                     wireless ? "audio_codec=aac" : "audio_codec=raw", "stay_awake=true"]
+                     wireless ? "audio_codec=aac" : "audio_codec=raw", "stay_awake=true",
+                     // Unlocked, the phone would sleep (and lock) after its screen timeout while you watch something
+                     // here. Raise it while mirroring; the server puts your setting back when mirroring ends.
+                     "screen_off_timeout=1800000"]
         }
         p.arguments = args
         let logName = audioSource != nil ? "Paired-call.log" : controlOnly ? "Paired-link.log" : "Paired.log"
@@ -460,7 +709,7 @@ final class Session {
         // The server needs a moment to listen; a forward tunnel accepts before that, so wait for the dummy byte.
         var first: Conn?
         for _ in 0 ..< 100 {
-            if let c = Conn(port: port), c.read(1) != nil { first = c; break }
+            if let c = stream(), c.read(1) != nil { first = c; break }
             usleep(100_000)
         }
         guard let v = first else { throw NSError(domain: "Paired", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't start mirroring.\nUnplug and replug your phone."]) }
@@ -481,20 +730,31 @@ final class Session {
             return
         }
         videoConn = v
-        audioConn = Conn(port: port)
-        controlConn = Conn(port: port)
+        audioConn = stream()
+        controlConn = stream()
         guard let meta = v.read(64) else { throw NSError(domain: "Paired", code: 3) }
         _ = meta
         guard let codec = v.read(4)?.u32(0), codec > 1 else {
             throw NSError(domain: "Paired", code: 4, userInfo: [NSLocalizedDescriptionKey: "Your phone refused screen capture."])
         }
-        if let a = audioConn, let ac = a.read(4)?.u32(0), ac == 0x0072_6177 || ac == 0x0061_6163 {   // "raw" / "aac"
-            audio = Audio()
-            let isAAC = ac == 0x0061_6163
-            Thread { [weak self] in self?.audioLoop(a, aac: isAAC) }.start()
-        }
         Thread { [weak self] in self?.videoLoop(v) }.start()
         if let c = controlConn { Thread { [weak self] in self?.deviceLoop(c) }.start() }
+        // Audio needs Android 11+. On older phones the server switches it off (codec 0); either way, never let
+        // waiting for audio hold up the picture.
+        if let a = audioConn {
+            Thread { [weak self] in
+                guard let ac = a.read(4)?.u32(0), ac == 0x0072_6177 || ac == 0x0061_6163 else {   // "raw" / "aac"
+                    clog("phone sound not available (needs Android 11 or later)"); return
+                }
+                // Create the player on the main thread, and only if the session hasn't been stopped meanwhile.
+                let player: Audio? = DispatchQueue.main.sync {
+                    guard let self, !self.stopped else { return nil }
+                    let au = Audio(); self.audio = au; return au
+                }
+                guard let player else { return }
+                self?.audioLoop(a, aac: ac == 0x0061_6163, into: player)
+            }.start()
+        }
     }
 
     private func videoLoop(_ c: Conn) {
@@ -511,6 +771,7 @@ final class Session {
             guard let payload = c.read(len) else { break }
             let config = flags & (1 << 62) != 0
             video.packet(payload, config: config)
+            if !config { frames += 1 }
             if first && !config {
                 first = false
                 DispatchQueue.main.async { self.onFirstFrame?() }
@@ -519,15 +780,16 @@ final class Session {
         end()
     }
 
-    private func audioLoop(_ c: Conn, aac: Bool = false) {
+    private func audioLoop(_ c: Conn, aac: Bool = false, into given: Audio? = nil) {
         while let h = c.read(12) {
             let len = Int(h.u32(8))
             guard let payload = c.read(len) else { break }
             let config = h.u64(0) & (1 << 62) != 0
+            guard let out = given ?? audio else { continue }
             if aac {
-                if config { audio?.aacConfig(payload) } else { audio?.aacPacket(payload) }
+                if config { out.aacConfig(payload) } else { out.aacPacket(payload) }
             } else if !config {
-                audio?.packet(payload)
+                out.packet(payload)
             }
         }
     }
@@ -558,7 +820,10 @@ final class Session {
         }
     }
 
+    private(set) var stopped = false
     func stop() {
+        stopped = true
+        relayProcess?.terminate()   // the phone side exits by itself once the server's connections close
         videoConn?.shut(); audioConn?.shut(); controlConn?.shut()
         videoConn = nil; audioConn = nil; controlConn = nil
         audio?.stop(); audio = nil
@@ -864,10 +1129,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var useWatcher: Process?
     var watcherSerial: String?
     var inUseWait = false
+    var keepAwake: DispatchSourceTimer?
     var lastClipCount = NSPasteboard.general.changeCount
     var lastPhoneClip = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Like iPhone Mirroring: locking the Mac (or its screen sleeping) ends mirroring, so the phone is free to
+        // time out and lock itself instead of being kept awake for an empty desk.
+        let stopForLock: (Notification) -> Void = { [weak self] _ in
+            guard let self, self.session != nil || self.splash.isVisible else { return }
+            clog("Mac locked or asleep: closing the mirror")
+            self.closeMirror()
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: stopForLock)
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screensaver.didstart"), object: nil, queue: .main, using: stopForLock)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: stopForLock)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: stopForLock)
         let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu()
         sub.addItem(withTitle: "Close Window", action: #selector(closeWindowAction), keyEquivalent: "w").target = self
         sub.addItem(withTitle: "Quit Paired", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -908,13 +1185,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         companion.app = self
         companion.start()
         startClipboardSync()
-        if CommandLine.arguments.contains("--background") {
+        if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
+            // First run: welcome and setup first, then the phone.
+            wantMirror = false
+            splash.orderOut(nil)
+            showOnboarding()
+        } else if CommandLine.arguments.contains("--background") {
             wantMirror = false
             splash.orderOut(nil)
             NSApp.setActivationPolicy(.accessory)
         } else {
             poll()
         }
+    }
+
+    let onboarding = OnboardingWindow()
+    func showOnboarding() {
+        onboarding.onFinish = { [weak self] in self?.openMirror() }
+        onboarding.show(app: self, companion: companion)
     }
 
     // Opening the app (Dock, Spotlight, `phone`) while it runs in the menu bar.
@@ -950,6 +1238,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func closeMirror() {
         wantMirror = false
+        pictureRetries = 0
         inUseWait = false
         stopUseWatcher()
         if let s = session {
@@ -982,7 +1271,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.global().async {
             let all = Session.adb(["devices", "-l"]).split(separator: "\n").map(String.init).dropFirst()
             func ready(_ l: String) -> Bool { l.split(separator: " ").dropFirst().first == "device" }
-            let usb = all.first { $0.contains("usb:") && ready($0) }
+            // (Hidden test switch `ignoreUSB`: behave as if unplugged, to test wireless with the cable in.)
+            let usb = UserDefaults.standard.bool(forKey: "ignoreUSB") ? nil : all.first { $0.contains("usb:") && ready($0) }
             var serial = usb?.split(separator: " ").first.map(String.init)
             var wireless = false
             if let s = serial {
@@ -1000,7 +1290,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 // Saved addresses first, then your own Tailscale phones (its Tailscale address can change).
                 let known = DispatchQueue.main.sync(execute: { self.addresses })
-                let found = Session.tailscalePhones().filter { !known.contains($0) }
+                let lan = Session.lanPhones().filter { !known.contains($0) }
+                let found = lan + Session.tailscalePhones().filter { !known.contains($0) && !lan.contains($0) }
                 for ip in known + found {
                     if let s = Session.connectVerified(ip, known: known) {
                         serial = s; wireless = true
@@ -1010,9 +1301,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             // Remember this phone's hardware serial, so a new address is only trusted if it's the same phone.
-            if let s = serial {
+            if let s = serial, !s.contains(":") {   // plugged in: the one place we trust without checking
                 let id = Session.adb(["-s", s, "shell", "getprop", "ro.serialno"])
                 if !id.isEmpty { UserDefaults.standard.set(id, forKey: "phoneSerial") }
+                Session.establishToken(s)
             }
             let unauthorized = all.contains { $0.contains("unauthorized") }
             let name = serial.map { Session.adb(["-s", $0, "shell", "settings", "get", "global", "device_name"]) } ?? ""
@@ -1025,7 +1317,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 guard let serial else {
                     self.model.status = unauthorized ? "Tap Allow on your phone"
-                        : "Can't reach your phone.\nCheck Tailscale is on, or plug it in."
+                        : "Can't reach your phone.\nPut it on the same Wi-Fi as this Mac, or plug it in."
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.poll() }
                     return
                 }
@@ -1051,7 +1343,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         s.onEnd = { [weak self] in self?.lost() }
         s.onClipboard = { [weak self] text in self?.phoneClipboard(text) }
         DispatchQueue.global().async {
-            do { try s.start() } catch {
+            do {
+                try s.start()
+                DispatchQueue.main.async { if self.session === s { self.startKeepAwake(); self.watchForPicture(s, serial: serial, wireless: wireless) } }
+            } catch {
                 DispatchQueue.main.async {
                     s.stop()
                     self.model.status = (error as NSError).localizedDescription
@@ -1059,6 +1354,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         guard self.wantMirror else { return }
                         self.model.status = "Retrying…"; self.poll()
                     }
+                }
+            }
+        }
+    }
+
+    // If no picture arrives (the phone dozed while the server started), start over instead of waiting forever.
+    var pictureRetries = 0
+    func watchForPicture(_ s: Session, serial: String, wireless: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            guard self.session === s, self.wantMirror, s.frames == 0 else { return }
+            self.pictureRetries += 1
+            clog("no picture after 8 s: restarting the mirror (try \(self.pictureRetries))")
+            s.onEnd = nil
+            s.stop()
+            self.session = nil
+            self.keepAwake?.cancel(); self.keepAwake = nil
+            let gaveUp = self.pictureRetries > 3
+            if gaveUp { self.pictureRetries = 0 }
+            self.model.status = gaveUp ? "Your phone isn't sending its screen.\nUnlock it; Paired keeps trying." : "Connecting…"
+            DispatchQueue.global().async {
+                _ = Session.adb(["-s", serial, "shell", "input keyevent 224"], timeout: 5)
+                // Through poll(), so the Bluetooth-only setting and device checks still apply.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (gaveUp ? 10 : 0)) {
+                    if self.wantMirror && self.session == nil { self.poll() }
                 }
             }
         }
@@ -1122,6 +1441,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func reveal() {
         guard wantMirror, let s = session else { return }
+        pictureRetries = 0
         if mirror == nil { buildMirror() }
         guard let w = mirror, let sv = screen else { return }
         sv.attach(s)
@@ -1151,10 +1471,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopUseWatcher()
         let script = """
         pkill -x getevent
-        echo "DEVS $(getevent -pl 2>/dev/null | awk '/^add device/{d=$4} /name:/{ if (tolower($0) ~ /touch|pmic|power|fp_input|fingerprint/) print d }' | tr '\\n' ' ')"
+        echo "DEVS $(getevent -pl 2>/dev/null | awk '/^add device/{d=$4} /ABS_MT_POSITION_X|KEY_POWER/{print d} /name:/{ if (tolower($0) ~ /touch|fingerprint|fp_input|goodix_fp|fpc/) print d }' | sort -u | tr '\\n' ' ')"
         exec getevent -l
         """
-        // getevent takes a single device, so watch them all and keep only the hand-operated ones.
+        // getevent takes a single device, so watch them all and keep only the hand-operated ones: any touchscreen
+        // (multi-touch) or power-button device, plus fingerprint sensors, chosen by capability so it works on any brand.
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: ADB)
         p.arguments = ["-s", serial, "shell", script]
@@ -1182,9 +1503,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? p.run()
         useWatcher = p; watcherSerial = serial
         clog("phone-use watcher started")
+        startKeepAwake()
+    }
+
+    // Over wireless Android won't keep the phone awake for us (stay-awake only works while charging): it dozes
+    // after the lock-screen timeout (~10 s) and the mirror goes black, or never sends a first picture at all.
+    // Nudge it from the moment we connect and every 1.5 s (the server keeps its own screen dark). These are
+    // software key events, so the touch watcher ignores them.
+    func startKeepAwake() {
+        keepAwake?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 0.3, repeating: 1.5, leeway: .milliseconds(200))
+        t.setEventHandler { [weak self] in
+            guard let self, let s = self.session, s.wireless, !self.inUseWait else { return }
+            s.key(224)                // WAKEUP: no-op when awake; wakes it at once if it starts to doze
+        }
+        t.resume()
+        keepAwake = t
     }
 
     func stopUseWatcher() {
+        keepAwake?.cancel(); keepAwake = nil
         guard let p = useWatcher else { return }
         useWatcher = nil
         if p.isRunning { p.terminate() }
@@ -1270,6 +1609,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func lost() {
+        clog("mirror connection ended (\(session?.frames ?? 0) frames)")
         stopUseWatcher()
         session = nil
         mirror?.orderOut(nil)
@@ -1288,6 +1628,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session?.stop()
         useWatcher?.terminate()
         if let serial = watcherSerial { _ = Session.adb(["-s", serial, "shell", "pkill -x getevent"]) }
+        companion.shutdown()
     }
 }
 
@@ -1296,3 +1637,4 @@ let delegate = App()
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()
+

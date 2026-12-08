@@ -2,17 +2,21 @@
 # Builds Paired.app into ./build. Usage: ./build.sh [--install]
 set -e
 cd "${0:h}"
-VERSION="1.0.3"
+VERSION="1.1.0"
 APP="build/Paired.app"
 rm -rf "$APP"
 mkdir -p build/icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -swift-version 5 main.swift companion.swift callui.swift dialer.swift -o "$APP/Contents/MacOS/Paired"
+# Apple silicon, runs on macOS 12 Monterey and later. (Without an explicit target the compiler would mark
+# the app for this Mac's own macOS version, and it wouldn't open on anything older.)
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift \
+  -o "$APP/Contents/MacOS/Paired"
 swift icon.swift
 for s in 16 32 128 256 512; do
   sips -z $s $s build/icon.png --out build/icon.iconset/icon_${s}x${s}.png >/dev/null
   sips -z $((s*2)) $((s*2)) build/icon.png --out build/icon.iconset/icon_${s}x${s}@2x.png >/dev/null
 done
 iconutil -c icns build/icon.iconset -o "$APP/Contents/Resources/icon.icns"
+cp relay/paired-relay.dex "$APP/Contents/Resources/"   # phone-side relay, built by relay/build.sh
 cat > "$APP/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -25,7 +29,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleURLTypes</key><array><dict>
   <key>CFBundleURLName</key><string>Phone calls and texts</string>
