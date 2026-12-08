@@ -347,7 +347,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 if !blocked { self.callPanel.inCall(name: name) }
             }
         } else {   // call over
-            let missed = previous == 1
+            let missed = previous == 1 && !declinedHere   // declining on the Mac isn't a missed call
+            declinedHere = false
             let name = callName
             lastDialed = ""
             DispatchQueue.main.async {
@@ -420,7 +421,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     func answer() { pressKey(5) }    // KEYCODE_CALL
-    func decline() { pressKey(6) }   // KEYCODE_ENDCALL
+    private var declinedHere = false
+    func decline() { if callState == 1 { declinedHere = true }; pressKey(6) }   // KEYCODE_ENDCALL
 
     // Send a key to the phone over the already-open link (instant); fall back to adb if the link isn't up.
     private func pressKey(_ code: Int32) {
@@ -629,8 +631,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
 
     // MARK: call audio on the Mac (hear the other person through the Mac; your voice still goes into the phone's mic)
 
+    // Phones that can't share call audio (Android 10, some makers): say so once, then stop trying.
+    private var callAudioUnsupported: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "callAudioUnsupported") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: "callAudioUnsupported") }
+    }
+
     private func startCallAudio(_ s: String) {
-        guard callAudioOn, callAudio == nil else { return }
+        let phoneID = UserDefaults.standard.string(forKey: "phoneSerial") ?? s
+        guard callAudioOn, callAudio == nil, !callAudioUnsupported.contains(phoneID) else { return }
         let a = Session(serial: s, wireless: s.contains(":"), audioSource: "voice-call-downlink")
         callAudio = a
         a.onEnd = { [weak self] in if self?.callAudio === a { self?.callAudio = nil } }
@@ -640,8 +649,11 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 clog("call audio on Mac: \(error.localizedDescription)")
                 a.stop()
                 DispatchQueue.main.async { if self.callAudio === a { self.callAudio = nil } }
+                let unsupported = (error as NSError).code == 5   // the phone refuses call-audio capture
+                if unsupported { self.callAudioUnsupported.insert(phoneID) }
                 self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
-                          body: (error as NSError).localizedDescription, category: "app", package: nil, sound: false)
+                          body: unsupported ? "This phone doesn't share call audio, so listen on the phone or your earbuds. Paired won't ask again."
+                                            : (error as NSError).localizedDescription, category: "app", package: nil, sound: false)
             }
         }
     }
@@ -716,10 +728,14 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             _ = self.adb(["-s", s, "shell", "mkdir -p /sdcard/Pictures/Markup; touch /data/local/tmp/pm-marker"])
             _ = self.adb(["-s", s, "push", file.path, dest])
             DispatchQueue.main.async { self.app?.session?.scanFile(dest); self.link?.scanFile(dest) }
-            sleep(2)
             let type = file.pathExtension.lowercased() == "pdf" ? "application/pdf" : "image/*"
-            let uri = self.adb(["-s", s, "shell", "content query --uri content://media/external/file --projection _id --where \"_data='\(dest)'\""])
-            let id = uri.components(separatedBy: "_id=").last?.prefix { $0.isNumber } ?? ""
+            // The phone indexes the new file a moment later; wait for it (up to ~6 s) so the editor gets a content URI.
+            var id = ""
+            for _ in 0 ..< 12 where id.isEmpty {
+                usleep(500_000)
+                let uri = self.adb(["-s", s, "shell", "content query --uri content://media/external/file --projection _id --where \"_data='\(dest)'\""])
+                id = uri.contains("_id=") ? String(uri.components(separatedBy: "_id=").last?.prefix { $0.isNumber } ?? "") : ""
+            }
             let target = id.isEmpty ? "file://" + dest : "content://media/external/file/\(id)"
             _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.EDIT -t \(type) -d \(Companion.q(target)) --grant-read-uri-permission --grant-write-uri-permission"])
             DispatchQueue.main.async { self.app?.openMirror() }
@@ -1114,7 +1130,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
 
     // Phone volume: `cmd media_session` on Android 10+, the older `media` tool as a fallback for some brands.
     static func volumeCmd(_ args: String) -> String {
-        "out=$(cmd media_session volume \(args) 2>&1); case \"$out\" in *\"an't find service\"*|*\"nknown\"*) media volume \(args) ;; *) echo \"$out\" ;; esac"
+        // Use the newer tool's answer only if it clearly worked; otherwise (any error text: "Can't find service",
+        // "Unknown command", Android 10's "No shell command implementation") fall back to `media`.
+        "out=$(cmd media_session volume \(args) 2>&1); case \"$out\" in *\"volume is\"*|*\"will \"*) echo \"$out\" ;; *) media volume \(args) ;; esac"
     }
 
     static func ipv4(_ s: String) -> UInt32? {

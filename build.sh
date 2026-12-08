@@ -2,7 +2,7 @@
 # Builds Paired.app into ./build. Usage: ./build.sh [--install]
 set -e
 cd "${0:h}"
-VERSION="1.1.0"
+VERSION="1.1.1"
 APP="build/Paired.app"
 rm -rf "$APP"
 mkdir -p build/icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"

@@ -587,7 +587,8 @@ final class Session {
         guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex"),
               let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host) else { return }
         let remote = "/data/local/tmp/paired-relay.dex"
-        Session.serverLock.lock(); let checked = Session.relayChecked.contains(serial); Session.serverLock.unlock()
+        Session.serverLock.lock(); var checked = Session.relayChecked.contains(serial); Session.serverLock.unlock()
+        if checked, Session.adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" { checked = false }
         if !checked {
             let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
             if remoteSum != Session.md5(dex) { _ = Session.adb(["-s", serial, "push", dex, remote], timeout: 60) }
@@ -661,7 +662,12 @@ final class Session {
             }
         }
         // Only upload the phone-side server when it changed (saves seconds on slow links).
-        // Checked once per phone per run (calls need to start fast).
+        // Checksum checked once per phone per run (calls need to start fast), but some phones (e.g. Android 10)
+        // remove the file after use, so always make sure it's still there.
+        if Session.serverChecked.contains(serial),
+           Session.adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" {
+            Session.serverLock.lock(); Session.serverChecked.remove(serial); Session.serverLock.unlock()
+        }
         if !Session.serverChecked.contains(serial) {
             let localSum = Session.md5(SERVER_JAR)
             let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
