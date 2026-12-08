@@ -46,6 +46,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var nowPlaying: (title: String, playing: Bool)?
     private var photoWatch: String?    // newest camera file when "Take Photo" started
     private var callAudio: Session?
+    private var savedCallVolume: String?
     private var markupWatch = 0
     var callAudioOn: Bool {
         get { defaults.object(forKey: "callAudio") as? Bool ?? true }
@@ -227,6 +228,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         clog("call state \(previous) -> \(state)")
         let blocked = zen == 2 || zen == 3
 
+        if state == 1 || state == 2 { DispatchQueue.main.async { self.startCallAudio(s) } }
+        if state == 2 { checkCallAudioHeard(s) }
+
         if state == 1 {   // ringing
             let number = out.split(separator: "\n").first { $0.contains("mCallIncomingNumber") }?
                 .split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
@@ -250,7 +254,6 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             let name = callName
             DispatchQueue.main.async {
                 if !blocked { self.callPanel.inCall(name: name) }
-                self.startCallAudio(s)
             }
         } else {   // call over
             let missed = previous == 1
@@ -471,7 +474,30 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
     }
 
+    // Once the call is answered: if the Mac is getting the caller's voice, turn the phone's earpiece
+    // down to its minimum so you hear the call from the Mac; otherwise say so.
+    private func checkCallAudioHeard(_ s: String) {
+        queue.asyncAfter(deadline: .now() + 4) {
+            guard self.callState == 2 else { return }
+            let heard = DispatchQueue.main.sync { self.callAudio?.audio?.heard ?? false }
+            clog("call audio on Mac: \(heard ? "caller audible" : "silent")")
+            if heard {
+                let v = self.adb(["-s", s, "shell", "cmd media_session volume --stream 0 --get"])
+                if let r = v.range(of: "volume is ") { self.savedCallVolume = String(v[r.upperBound...].prefix { $0.isNumber }) }
+                _ = self.adb(["-s", s, "shell", "cmd media_session volume --stream 0 --set 1"])
+            } else if self.callAudioOn {
+                self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
+                          body: "Your phone only gives Paired silence for calls, so listen on the phone or your earbuds.",
+                          category: "app", package: nil, sound: false)
+            }
+        }
+    }
+
     private func stopCallAudio() {
+        if let v = savedCallVolume, let s = serial {
+            savedCallVolume = nil
+            queue.async { _ = self.adb(["-s", s, "shell", "cmd media_session volume --stream 0 --set \(v)"]) }
+        }
         callAudio?.onEnd = nil
         callAudio?.stop()
         callAudio = nil

@@ -214,6 +214,7 @@ final class Audio {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     private var queued = 0
     private let lock = NSLock()
+    private(set) var heard = false   // any non-silent audio received (some phones only give silence for calls)
 
     init() {
         engine.attach(player)
@@ -231,6 +232,7 @@ final class Audio {
         let l = buf.floatChannelData![0], r = buf.floatChannelData![1]
         d.withUnsafeBytes { p in
             let s = p.bindMemory(to: Int16.self)
+            if !heard, s.contains(where: { abs(Int32(Int16(littleEndian: $0))) > 8 }) { heard = true }
             for i in 0 ..< frames {
                 l[i] = Float(Int16(littleEndian: s[2 * i])) / 32768
                 r[i] = Float(Int16(littleEndian: s[2 * i + 1])) / 32768
