@@ -47,5 +47,17 @@ check(PhoneOutput.lockScreenShowing("") == nil, "unknown lock state")
 check(PhoneOutput.accessDenied("Error while accessing provider:com.android.contacts\njava.lang.SecurityException: Permission Denial: opening provider"), "contacts refused")
 check(!PhoneOutput.accessDenied("Row: 0 display_name=Asha Rao, data1=+15550100"), "contacts allowed")
 
+// The phone's screen: lit while locked, dark once it has stayed unlocked.
+func run(_ readings: [Bool?]) -> [Bool?] {
+    var screen = LockedScreenPower()
+    return readings.map { screen.update(locked: $0) }
+}
+check(run([true, true, true]) == [nil, nil, nil], "stays lit while locked")
+check(run([true, false, false, false, false, false]) == [nil, nil, nil, nil, false, nil], "darkens a few seconds after unlock")
+check(run([false, false, false, false]) == [nil, nil, nil, false], "mirroring starts unlocked")
+check(run([false, false, false, false, true]).last! == true, "relocking lights it again")
+check(run([false, false, true, false, false, false]) == [nil, nil, nil, nil, nil, nil], "a relock restarts the wait")
+check(run([nil, nil, nil, nil, nil]) == [nil, nil, nil, nil, nil], "unknown lock state changes nothing")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

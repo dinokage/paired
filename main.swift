@@ -360,6 +360,7 @@ final class Session {
     var onClipboard: ((String) -> Void)?
     private var ended = false
     private(set) var frames = 0
+    private(set) var screenOnWhileLocked = false
 
     let wireless: Bool
     let controlOnly: Bool
@@ -696,6 +697,10 @@ final class Session {
                 _ = Session.adb(["-s", serial, "push", SERVER_JAR, remote], timeout: 180)
             }
             Session.serverLock.lock(); Session.serverChecked.insert(serial); Session.serverLock.unlock()
+        }
+        if !controlOnly && audioSource == nil {
+            screenOnWhileLocked = Session.adb(["-s", serial, "shell", "getprop", "ro.product.manufacturer"], timeout: 10)
+                .caseInsensitiveCompare("Xiaomi") == .orderedSame
         }
         let socketName = String(format: "scrcpy_%08x", scid)
         _ = Session.adb(["-s", serial, "forward", "tcp:\(port)", "localabstract:\(socketName)"])
@@ -1193,6 +1198,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var watcherSerial: String?
     var inUseWait = false
     var keepAwake: DispatchSourceTimer?
+    var unlockWatch: DispatchSourceTimer?
     var lastClipCount = NSPasteboard.general.changeCount
     var lastPhoneClip = ""
 
@@ -1514,7 +1520,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let w = mirror, let sv = screen else { return }
         sv.attach(s)
         fit(s.size)
-        s.displayPower(false)   // phone screen stays dark while you use it here
+        // The phone's screen stays dark while you use it here (Xiaomi: once it's unlocked, see startScreenWatch).
+        s.displayPower(s.screenOnWhileLocked)
         w.alphaValue = 0
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(sv)
@@ -1530,6 +1537,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
+        if s.screenOnWhileLocked { startScreenWatch(s) }
+    }
+
+    // Xiaomi phones: the home screen only reveals its icons if the phone's screen is on at the moment of unlocking.
+    // Otherwise the mirror shows just the wallpaper, though taps still open the hidden apps. So keep the screen lit
+    // while the phone is locked, and darken it once it has stayed unlocked long enough to finish drawing.
+    func startScreenWatch(_ s: Session) {
+        var screen = LockedScreenPower()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "screenwatch"))
+        t.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(100))
+        t.setEventHandler { [weak self] in
+            let policy = Session.adb(["-s", s.serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
+            guard let on = screen.update(locked: PhoneOutput.lockScreenShowing(policy)) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.session === s else { return }
+                clog(on ? "phone locked: leaving its screen on until it is unlocked" : "phone unlocked: darkening its screen")
+                s.displayPower(on)
+            }
+        }
+        t.resume()
+        unlockWatch = t
     }
 
     // MARK: one place at a time, like iPhone Mirroring
@@ -1592,6 +1620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func stopUseWatcher() {
         keepAwake?.cancel(); keepAwake = nil
+        unlockWatch?.cancel(); unlockWatch = nil
         guard let p = useWatcher else { return }
         useWatcher = nil
         if p.isRunning { p.terminate() }

@@ -2,6 +2,22 @@
 // output copied from real phones: makers and Android versions word these differently.
 import Foundation
 
+// When to light the phone's own screen on phones that must be unlocked with it on. Fed once a second.
+struct LockedScreenPower {
+    private var on = true          // lit when mirroring starts
+    private var unlockedFor = 0
+
+    // Returns the new screen state when it should change. nil lock state: can't tell, change nothing.
+    mutating func update(locked: Bool?) -> Bool? {
+        guard let locked else { return nil }
+        unlockedFor = locked ? 0 : unlockedFor + 1
+        let want = locked || (on && unlockedFor < 4)   // about 3 s after the unlock, to finish drawing
+        guard want != on else { return nil }
+        on = want
+        return want
+    }
+}
+
 enum PhoneOutput {
     // `dumpsys telephony.registry` has one block per SIM, so a dual-SIM phone reports two call states and the
     // call may be on either. Like Android itself: ringing wins over in a call, which wins over idle.
