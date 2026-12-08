@@ -63,6 +63,21 @@ enum PhoneOutput {
         return nil
     }
 
+    // A PIN or password Paired can type: the characters a keyboard sends as key presses.
+    static func validPIN(_ pin: String) -> Bool {
+        (4 ... 32).contains(pin.count) && pin.unicodeScalars.allSatisfy { (32 ... 126).contains($0.value) }
+    }
+
+    // `dumpsys user`: the owner (listed first) has unlocked the phone since it restarted.
+    static func unlockedSinceRestart(_ users: String) -> Bool {
+        users.split(separator: "\n").first { $0.contains("State:") }?.contains("RUNNING_UNLOCKED") ?? false
+    }
+
+    // `mCurrentFocus=`: keys would go to the lock screen (named differently across Android versions), not to an app.
+    static func lockScreenHasFocus(_ focus: String) -> Bool {
+        ["NotificationShade", "StatusBar", "Keyguard", "Bouncer"].contains { focus.contains(" \($0)}") }
+    }
+
     // The phone refused a `content query` (MIUI does this for contacts).
     static func accessDenied(_ output: String) -> Bool {
         output.contains("SecurityException") || output.contains("Permission Denial")

@@ -59,5 +59,18 @@ check(run([false, false, false, false, true]).last! == true, "relocking lights i
 check(run([false, false, true, false, false, false]) == [nil, nil, nil, nil, nil, nil], "a relock restarts the wait")
 check(run([nil, nil, nil, nil, nil]) == [nil, nil, nil, nil, nil], "unknown lock state changes nothing")
 
+// Unlocking from the Mac.
+check(PhoneOutput.validPIN("1234") && PhoneOutput.validPIN("correct horse 9!"), "PIN and password")
+for bad in ["", "123", "pässword", "12\n34", String(repeating: "1", count: 33)] {
+    check(!PhoneOutput.validPIN(bad), "rejected: \(bad.debugDescription)")
+}
+check(!PhoneOutput.unlockedSinceRestart("    State: RUNNING_LOCKED"), "restarted, not yet unlocked")
+check(PhoneOutput.unlockedSinceRestart("    State: RUNNING_UNLOCKED"), "unlocked since restart")
+check(!PhoneOutput.unlockedSinceRestart(""), "unknown user state")
+check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 NotificationShade}"), "lock screen (Android 11)")
+check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 StatusBar}"), "lock screen (Android 10)")
+check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 com.example/com.example.StatusBarActivity}"), "an app")
+check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=null"), "nothing focused")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

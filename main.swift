@@ -1220,6 +1220,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.submenu = sub; menu.addItem(item)
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
         phoneMenu.addItem(withTitle: "Phone (Contacts & Keypad)…", action: #selector(goDialer), keyEquivalent: "k").target = self
+        phoneMenu.addItem(withTitle: "Unlock Phone", action: #selector(goUnlock), keyEquivalent: "u").target = self
+        // Also here: on a crowded or notched menu bar the Paired icon can be hidden.
+        phoneMenu.addItem(withTitle: "Set Up Touch ID Unlock…", action: #selector(goUnlockSetUp), keyEquivalent: "").target = self
+        phoneMenu.addItem(withTitle: "Forget Saved Phone PIN", action: #selector(goUnlockForget), keyEquivalent: "").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
                                   ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
@@ -1330,6 +1334,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
+    @objc func goUnlock() { companion.unlockPhone() }
+    @objc func goUnlockSetUp() { companion.setUpUnlock() }
+    @objc func goUnlockForget() { companion.forgetUnlock() }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }

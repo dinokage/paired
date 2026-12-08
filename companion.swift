@@ -43,7 +43,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var battery = ""
     private var batteryLevel: Int?
     private var charging = false
-    private var serial: String?
+    private(set) var serial: String?
+    var unlocking = false
     var link: Session?                 // background control link: clipboard + opening apps, no video
     private var linkStarting = false
     private let callAudioQueue = DispatchQueue(label: "callaudio", qos: .userInteractive)
@@ -553,7 +554,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if seen.count > 2000 { seen.removeAll(); seeded = false }
     }
 
-    private func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
+    func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
         let c = UNMutableNotificationContent()
         c.title = title
         c.subtitle = subtitle
@@ -1251,6 +1252,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
         }
         menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
+        menu.addItem(item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u"))
         menu.addItem(.separator())
         menu.addItem(section("Phone"))
         menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))
@@ -1281,6 +1283,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
         settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
+        settings.addItem(.separator())
+        settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
+        if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
         settings.addItem(.separator())
         settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
         settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))

@@ -1,0 +1,168 @@
+// Unlock the phone from the Mac. ⌘U brings up the phone's PIN or password screen. If you chose to save it, Paired
+// asks for Touch ID (or your Mac password) and types it for you, through the same channel as your own typing.
+import AppKit
+import CryptoKit
+import LocalAuthentication
+import Security
+
+// The saved PIN, in the Mac's login keychain, one per phone. It is tied to the pairing secret on the phone (see
+// Session.tokenPath): a serial number can be faked, so it alone never gets the PIN.
+enum UnlockStore {
+    static func fingerprint(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    // The pairing secret the phone holds right now. nil: none, or it can't be read.
+    static func phoneFingerprint(_ serial: String) -> String? {
+        let t = Session.adb(["-s", serial, "shell", "cat \(Session.tokenPath) 2>/dev/null"], timeout: 8)
+        return t.count < 32 ? nil : fingerprint(t)
+    }
+    static func savedFingerprint(_ phone: String) -> String? {
+        var q = query(phone); q[kSecReturnAttributes] = true
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return (out as? [String: Any])?[kSecAttrComment as String] as? String
+    }
+    private static func query(_ phone: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "io.github.mr-robot6967.paired.unlock", kSecAttrAccount: phone]
+    }
+    static func has(_ phone: String) -> Bool {
+        var q = query(phone); q[kSecReturnAttributes] = true
+        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+    }
+    static func load(_ phone: String) -> String? {
+        var q = query(phone); q[kSecReturnData] = true
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+    static func save(_ pin: String, _ phone: String, fingerprint: String) -> Bool {
+        delete(phone)
+        var q = query(phone); q[kSecValueData] = Data(pin.utf8); q[kSecAttrLabel] = "Paired: phone unlock"; q[kSecAttrComment] = fingerprint
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+    static func delete(_ phone: String) { SecItemDelete(query(phone) as CFDictionary) }
+}
+
+extension Companion {
+    var unlockID: String? { UserDefaults.standard.string(forKey: "phoneSerial") }
+    var unlockSaved: Bool { unlockID.map(UnlockStore.has) ?? false }
+
+    @objc func setUpUnlock() {
+        guard let phone = unlockID, let serial else {
+            unlockNotice("Phone not connected", "Connect your phone (once with a cable), then set up unlock.")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Unlock your phone with Touch ID"
+        a.informativeText = "Enter your phone's PIN or password. It is saved in this Mac's keychain, and anyone who can get into your Mac account may be able to read it. Patterns aren't supported."
+        let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 240, height: 24))
+        let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        first.placeholderString = "PIN or password"
+        again.placeholderString = "Once more"
+        first.nextKeyView = again
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 54))
+        box.addSubview(first); box.addSubview(again)
+        a.accessoryView = box
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = first
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        // A typo would spend an unlock attempt on the phone, so insist both match.
+        guard first.stringValue == again.stringValue, PhoneOutput.validPIN(first.stringValue) else {
+            unlockNotice("Not saved", "The two entries must match: 4 to 32 characters, without accents or emoji.")
+            return
+        }
+        guard let print = UnlockStore.phoneFingerprint(serial) else {
+            unlockNotice("Not saved", "Plug your phone in with a cable once, then try again.")
+            return
+        }
+        let ok = UnlockStore.save(first.stringValue, phone, fingerprint: print)
+        unlockNotice(ok ? "Phone unlock is on" : "Not saved",
+                     ok ? "Press ⌘U while your phone is locked." : "The keychain refused to store it.")
+    }
+
+    @objc func forgetUnlock() {
+        if let phone = unlockID { UnlockStore.delete(phone) }
+    }
+
+    @objc func unlockPhone() {
+        guard !unlocking else { return }
+        unlocking = true
+        app?.openMirror()
+        waitForMirror(tries: 40)
+    }
+
+    // The mirror may still be connecting.
+    private func waitForMirror(tries: Int) {
+        if let s = app?.session, s.frames > 0 {
+            DispatchQueue.global(qos: .userInitiated).async { self.unlock(s) }
+        } else if tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.waitForMirror(tries: tries - 1) }
+        } else {
+            unlocking = false
+        }
+    }
+
+    private func unlock(_ s: Session) {
+        defer { DispatchQueue.main.async { self.unlocking = false } }
+        func shell(_ c: String) -> String { Session.adb(["-s", s.serial, "shell", c], timeout: 8) }
+        func locked() -> Bool? { PhoneOutput.lockScreenShowing(shell("dumpsys window policy | grep -E '^ *showing='")) }
+        // The mirror is still the one we started with (you haven't picked the phone up or closed the window).
+        func current() -> Bool { DispatchQueue.main.sync { app?.session === s } }
+        func showKeypad() { _ = shell("input keyevent 224; wm dismiss-keyguard") }
+
+        guard locked() == true else { return }
+        // After a restart, Android wants the PIN typed by you: go on only if it clearly says you have.
+        let ready = PhoneOutput.unlockedSinceRestart(shell("dumpsys user | grep 'State:'"))
+        guard let phone = DispatchQueue.main.sync(execute: { unlockID }), let saved = UnlockStore.savedFingerprint(phone),
+              ready, UnlockStore.phoneFingerprint(s.serial) == saved else {
+            showKeypad()
+            return
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        var allowed = false
+        let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone") { ok, _ in
+            allowed = ok; done.signal()
+        }
+        if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); return }
+        guard allowed, current(), UnlockStore.phoneFingerprint(s.serial) == saved, let pin = UnlockStore.load(phone) else { showKeypad(); return }
+
+        showKeypad()
+        usleep(1_200_000)   // a key sent before the keypad is up gets swallowed
+        // Only type into the lock screen, never into an app that is showing.
+        func atLockScreen() -> Bool {
+            locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -m1 mCurrentFocus")) && current()
+        }
+        guard atLockScreen() else { return }
+        // One attempt only: repeating a wrong PIN can lock the phone out or wipe it. From the first key on, the PIN
+        // is kept only if the phone is seen to unlock, however this ends.
+        defer {
+            if locked() != false {
+                UnlockStore.delete(phone)
+                clog("unlock from the Mac failed: saved PIN removed")
+                DispatchQueue.main.async {
+                    self.unlockNotice("Phone didn't unlock", "Paired removed the saved PIN so it won't try again. Set it up again from the menu bar.")
+                }
+            }
+        }
+        for c in pin {
+            guard current() else { return }
+            DispatchQueue.main.sync { s.text(String(c)) }
+            usleep(80_000)
+        }
+        usleep(1_500_000)
+        // Some phones submit on the last digit; the others need Return. Never send it to an app.
+        if atLockScreen() { DispatchQueue.main.sync { s.key(66) } }
+        for _ in 0 ..< 6 {
+            usleep(500_000)
+            if locked() == false { clog("phone unlocked from the Mac"); return }
+        }
+    }
+
+    private func unlockNotice(_ title: String, _ body: String) {
+        post(id: "unlock", title: title, subtitle: "", body: body, category: "app", package: nil, sound: false)
+    }
+}

@@ -19,6 +19,7 @@ Not affiliated with Apple or Google.
 | | |
 |---|---|
 | **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac, levelled up to a normal volume (Settings → Louder Phone Sound). Works over USB or wirelessly; over Wi-Fi the video goes straight to the Mac instead of through adb, for much less lag. Like iPhone Mirroring, it takes turns with the phone: pick up the phone and the Mac pauses; lock it and the Mac continues. |
+| **Unlock** | **⌘U** brings up the phone's PIN screen so you can type it. Optionally save the PIN (Phone menu → Set Up Touch ID Unlock…, or the same item under Settings in the menu bar icon) and ⌘U unlocks with Touch ID or your Mac password. |
 | **Notifications** | Phone notifications appear on the Mac within about a second, grouped by app. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
 | **Calls** | Your Mac rings with the iPhone ringtone and a Liquid Glass call banner (name, number type and number, contact photo, Decline / Accept). The phone goes quiet while the Mac rings. Drag the banner anywhere; it remembers where. Hear the caller on the Mac (see Limits). Call from the Mac with **Call a Number…** or by clicking any phone number. Missed calls become notifications. |
 | **Universal Clipboard** | Copy on one, paste on the other, in both directions. |
@@ -77,6 +78,7 @@ Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 
 ## Security and privacy
 
+- **Touch ID unlock is off unless you set it up.** It stores your phone's PIN or password in the Mac's login keychain. Paired checks Touch ID (or your Mac password) before typing it, but that check is made by the app, not enforced by the keychain, so treat anyone with access to your Mac account as able to unlock your phone. Paired tries once, removes the PIN if the phone stays locked, and never types it after a phone restart until you've unlocked by hand. Patterns aren't supported. Because Paired isn't signed with a developer certificate, macOS may ask for your login password the first time it reads the PIN after an update.
 - Everything stays between your Mac and your phone. Paired has no server and no analytics. Apart from your own phone, it only contacts GitHub to check for and download updates (sending nothing but its version number); Find My opens Google's page in your browser.
 - **Updates are verified.** Paired installs an update only if the download matches the SHA-256 published in the release notes and contains Paired itself.
 - **Pairing secret.** While the phone is plugged in, Paired stores a random secret in a file only the phone's debugging shell can read. Every wireless connection must match it, so another device can't pose as your phone.
