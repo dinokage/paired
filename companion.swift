@@ -38,6 +38,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var delivered: [String: [String]] = [:]   // phone notification key -> Mac notification ids
     private var seeded = false
     private var callState = 0
+    private var inputChecked: String?   // phone known to accept taps and keys from this Mac
+    private var toldInputBlocked = false
     private var battery = ""
     private var batteryLevel: Int?
     private var charging = false
@@ -105,6 +107,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "call", actions: [answer, decline], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "app", actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "control", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "update", actions: [UNNotificationAction(identifier: "install", title: "Update Now", options: [])],
                                    intentIdentifiers: [], options: []),
         ])
@@ -202,6 +205,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         serial = findPhone()
         if serial != before {
             clog("phone: \(serial ?? "not connected")")
+            inputChecked = nil   // check again: the switch can be turned off, and this may be another phone
+            DispatchQueue.main.async { self.app?.model.controlBlocked = false }
             if let s = serial {   // learn the phone's name (used for Bluetooth matching and the menu)
                 let n = adb(["-s", s, "shell", "settings", "get", "global", "device_name"])
                 if !n.isEmpty && n != "null" {
@@ -214,6 +219,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             DispatchQueue.main.async { self.battery = ""; self.batteryLevel = nil; self.updateStatusIcon() }
             return
         }
+        if s != inputChecked && (s != before || tickCount % 5 == 0) { checkControl(s) }
         let modes = adb(["-s", s, "shell", "settings get global mode_ringer; settings get global zen_mode"]).split(separator: "\n")
         if modes.count == 2 {
             let r = Int(modes[0].trimmingCharacters(in: .whitespaces)) ?? 2, z = Int(modes[1].trimmingCharacters(in: .whitespaces)) ?? 0
@@ -247,6 +253,39 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             _ = symbol
             self.updateStatusIcon()
         }
+    }
+
+    // MARK: can this Mac control the phone?
+
+    // Without this the mirror shows the phone but ignores every click and key, and answering or declining calls
+    // from the Mac does nothing, so say what to switch on. Checked again until it works.
+    private func checkControl(_ s: String) {
+        guard let blocked = PhoneOutput.inputBlocked(adb(["-s", s, "shell", "input keyevent 0 2>&1; echo done"])) else { return }
+        inputChecked = blocked ? nil : s
+        DispatchQueue.main.async {
+            guard let model = self.app?.model, model.controlBlocked != blocked else { return }
+            model.controlBlocked = blocked
+            clog(blocked ? "phone blocks input from this Mac" : "phone accepts input from this Mac")
+            guard blocked, !self.toldInputBlocked else { return }
+            self.toldInputBlocked = true
+            self.post(id: "control", title: "Your phone is blocking control", subtitle: "",
+                      body: "Clicks and typing won't work yet. Click to see what to switch on.", category: "control", package: nil, sound: false)
+        }
+    }
+
+    @objc func showControlHelp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Allow control from this Mac"
+        a.informativeText = """
+        Your phone shows its screen but refuses taps and keys from a computer. On the phone, open Developer options and switch on:
+
+        • Xiaomi, Redmi, POCO: "USB debugging (Security settings)". It may ask you to sign in to a Mi account.
+        • OPPO, realme, OnePlus: "Disable permission monitoring".
+
+        Then close and reopen the phone window. If it still ignores clicks, restart the phone and plug it in once.
+        """
+        a.runModal()
     }
 
     // MARK: calls
@@ -304,8 +343,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private func checkCall(_ s: String) {
-        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -m2 -E 'mCallState|mCallIncomingNumber'"])
-        let state = Int(out.split(separator: "\n").first { $0.contains("mCallState") }?.split(separator: "=").last ?? "0") ?? 0
+        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber='"])
+        let (state, incoming) = PhoneOutput.call(out)
         let previous = callState
         callState = state
         guard state != previous else { return }
@@ -316,8 +355,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if state == 2 { checkCallAudioHeard(s) }
 
         if state == 1 {   // ringing
-            let number = out.split(separator: "\n").first { $0.contains("mCallIncomingNumber") }?
-                .split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+            let number = incoming
             let contact = contactInfo(s, number)
             let who = contact.name ?? (number.isEmpty ? "Unknown Caller" : Companion.formatNumber(number))
             callName = who
@@ -440,7 +478,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                                              "com.google.android.dialer", "com.android.server.telecom", "com.oplus.battery",
                                              "com.samsung.android.dialer", "com.samsung.android.incallui", "com.android.incallui",
                                              "com.android.dialer", "com.oplus.incallui", "com.coloros.incallui", "com.miui.voip",
-                                             "com.coloros.phonemanager"]
+                                             "com.coloros.phonemanager", "com.xiaomi.mi_connect_service"]
     private static let names: [String: String] = [
         "com.whatsapp": "WhatsApp", "com.instagram.android": "Instagram", "com.snapchat.android": "Snapchat",
         "com.google.android.gm": "Gmail", "com.google.android.apps.messaging": "Messages", "com.discord": "Discord",
@@ -450,7 +488,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         "com.spotify.music": "Spotify", "com.reddit.frontpage": "Reddit", "com.android.chrome": "Chrome",
         "com.google.android.youtube": "YouTube", "com.ubercab": "Uber", "com.rapido.passenger": "Rapido",
         "in.amazon.mShop.android.shopping": "Amazon", "com.github.android": "GitHub", "com.openai.chatgpt": "ChatGPT",
-        "com.android.shell": "Android", "com.google.android.apps.photos": "Google Photos",
+        "com.android.shell": "Android", "com.android.vending": "Play Store", "com.miui.securitycenter": "Security",
+        "com.google.android.apps.photos": "Google Photos",
         "com.google.android.calendar": "Calendar", "com.google.android.apps.maps": "Maps",
         "com.google.android.apps.tachyon": "Google Meet", "com.google.android.apps.bard": "Gemini",
         "com.hdfcbank.payzapp": "PayZapp", "com.sbi.lotusintouch": "YONO SBI", "com.jio.myjio": "MyJio",
@@ -474,7 +513,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             }
             guard let pkg = after("pkg=", in: head), let key = after("key=", in: head) else { continue }
             if Companion.skip.contains(pkg) { continue }
-            if head.contains("ONGOING_EVENT") || head.contains("FOREGROUND_SERVICE") || head.contains("GROUP_SUMMARY") { continue }
+            if PhoneOutput.isBackgroundNotification(head) { continue }
             let intercepted = lines.contains { $0.trimmingCharacters(in: .whitespaces) == "mIntercept=true" }
             func extra(_ name: String) -> String? {
                 for l in lines.prefix(80) {
@@ -544,7 +583,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             case "decline": self.decline()
             case "install": self.updater.install()
             default:
-                if response.notification.request.content.categoryIdentifier == "update" { self.updater.install() }
+                if response.notification.request.content.categoryIdentifier == "control" { self.showControlHelp() }
+                else if response.notification.request.content.categoryIdentifier == "update" { self.updater.install() }
                 else if response.notification.request.content.categoryIdentifier == "call" { self.app?.openMirror() }
                 else { self.app?.openMirror(app: pkg) }
             }
@@ -617,6 +657,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     @objc func toggleSoundBoost() {
         Audio.boostOn.toggle()
         app?.session?.audio?.setBoost(Audio.boostOn)
+        app?.session?.lateSound?.audio?.setBoost(Audio.boostOn)
         callAudio?.audio?.setBoost(Audio.boostOn)
         updateStatusIcon()
     }
@@ -662,14 +703,18 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     // down to its minimum so you hear the call from the Mac; otherwise say so.
     private func checkCallAudioHeard(_ s: String) {
         queue.asyncAfter(deadline: .now() + 4) {
-            guard self.callState == 2 else { return }
+            // Already said this phone can't share call audio: don't repeat it every call.
+            let phoneID = UserDefaults.standard.string(forKey: "phoneSerial") ?? s
+            guard self.callState == 2, !self.callAudioUnsupported.contains(phoneID), self.callAudio != nil else { return }
             let heard = DispatchQueue.main.sync { self.callAudio?.audio?.heard ?? false }
             clog("call audio on Mac: \(heard ? "caller audible" : "silent")")
             if heard {
                 let v = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --get")])
                 if let r = v.range(of: "volume is ") { self.savedCallVolume = String(v[r.upperBound...].prefix { $0.isNumber }) }
                 _ = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --set 1")])
-            } else if self.callAudioOn {
+            } else if self.callAudioOn, !UserDefaults.standard.bool(forKey: "toldCallSilent-" + phoneID) {
+                // Once per phone. Keep trying on later calls, since the caller may just have been quiet.
+                UserDefaults.standard.set(true, forKey: "toldCallSilent-" + phoneID)
                 self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
                           body: "Your phone only gives Paired silence for calls, so listen on the phone or your earbuds.",
                           category: "app", package: nil, sound: false)
@@ -874,7 +919,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         guard let s = serial else { return }
         dialer.model.loading = true
         queue.async {
-            let out = self.adb(["-s", s, "shell", "content query --uri content://com.android.contacts/data/phones --projection display_name:data1"])
+            let out = self.adb(["-s", s, "shell", "content query --uri content://com.android.contacts/data/phones --projection display_name:data1 2>&1"])
+            let denied = PhoneOutput.accessDenied(out)
             var seen = Set<String>(), list: [Contact] = []
             for line in out.split(separator: "\n") {
                 guard let n = line.range(of: "display_name="), let d = line.range(of: ", data1=") else { continue }
@@ -884,7 +930,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 if !number.isEmpty, seen.insert(key).inserted { list.append(Contact(name: name, number: number)) }
             }
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            DispatchQueue.main.async { self.dialer.model.contacts = list; self.dialer.model.loading = false }
+            DispatchQueue.main.async { self.dialer.model.contacts = list; self.dialer.model.denied = denied; self.dialer.model.loading = false }
         }
     }
 
@@ -1201,6 +1247,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
 
         menu.addItem(.separator())
+        if ready && app?.model.controlBlocked == true {
+            menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
+        }
         menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
         menu.addItem(.separator())
         menu.addItem(section("Phone"))

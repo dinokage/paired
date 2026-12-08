@@ -1,0 +1,54 @@
+// Reading what the phone says back. Pure functions (no adb, no UI), so `./test.sh` can check them against
+// output copied from real phones: makers and Android versions word these differently.
+import Foundation
+
+enum PhoneOutput {
+    // `dumpsys telephony.registry` has one block per SIM, so a dual-SIM phone reports two call states and the
+    // call may be on either. Like Android itself: ringing wins over in a call, which wins over idle.
+    static func call(_ registry: String) -> (state: Int, number: String) {
+        var sims: [(state: Int, number: String)] = []
+        for line in registry.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("mCallState=") {
+                sims.append((Int(t.dropFirst("mCallState=".count)) ?? 0, ""))
+            } else if t.hasPrefix("mCallIncomingNumber="), !sims.isEmpty {
+                sims[sims.count - 1].number = String(t.dropFirst("mCallIncomingNumber=".count))
+            }
+        }
+        return sims.first { $0.state == 1 } ?? sims.first { $0.state == 2 } ?? (0, "")
+    }
+
+    // Ongoing, foreground-service and group-summary notifications (downloads, VPN status, "app is running") aren't
+    // news. Android 11 and 12 print the flags as a number (flags=0x62), newer versions by name.
+    static func isBackgroundNotification(_ record: String) -> Bool {
+        guard let r = record.range(of: "flags=") else { return false }
+        let flags = record[r.upperBound...].prefix { $0 != " " && $0 != ")" }
+        if flags.hasPrefix("0x") {
+            // FLAG_ONGOING_EVENT 0x2, FLAG_FOREGROUND_SERVICE 0x40, FLAG_GROUP_SUMMARY 0x200
+            return (Int(flags.dropFirst(2), radix: 16) ?? 0) & 0x242 != 0
+        }
+        return ["ONGOING_EVENT", "FOREGROUND_SERVICE", "GROUP_SUMMARY"].contains { flags.contains($0) }
+    }
+
+    // Output of `input keyevent 0 2>&1; echo done` (key 0 does nothing). nil: the phone didn't answer.
+    // Xiaomi, OPPO and others refuse taps and keys from a computer until an extra developer switch is on.
+    static func inputBlocked(_ output: String) -> Bool? {
+        guard output.hasSuffix("done") else { return nil }
+        return output.contains("INJECT_EVENTS")
+    }
+
+    // `dumpsys window policy`: is the lock screen up? nil: can't tell.
+    static func lockScreenShowing(_ policy: String) -> Bool? {
+        for line in policy.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t == "showing=true" { return true }
+            if t == "showing=false" { return false }
+        }
+        return nil
+    }
+
+    // The phone refused a `content query` (MIUI does this for contacts).
+    static func accessDenied(_ output: String) -> Bool {
+        output.contains("SecurityException") || output.contains("Permission Denial")
+    }
+}

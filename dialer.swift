@@ -13,6 +13,7 @@ final class DialerModel: ObservableObject {
     @Published var query = ""
     @Published var contacts: [Contact] = []
     @Published var loading = false
+    @Published var denied = false
 
     var matches: [Contact] {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -57,6 +58,11 @@ struct DialerView: View {
             .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding([.horizontal, .top], 14)
 
+            if model.denied {
+                Text("Your phone isn't sharing contacts. Some phones need an extra switch in Developer options (on Xiaomi: USB debugging (Security settings)).")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 18).padding(.top, 8)
+            }
             if isNumber || model.query.isEmpty && model.contacts.isEmpty {
                 keypad.padding(.top, 10)
             } else {

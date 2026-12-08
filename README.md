@@ -35,6 +35,7 @@ Not affiliated with Apple or Google.
 
 - Apple silicon Mac, macOS 12 Monterey or later
 - Android 10 or later (phone sound on the Mac needs Android 11 or later) with **USB debugging** on (Settings → About → tap Build number 7 times → Developer options)
+- **Xiaomi, Redmi, POCO (MIUI / HyperOS):** also switch on **USB debugging (Security settings)** in Developer options. Without it the phone mirrors but ignores clicks and keys. OPPO, realme and OnePlus call the equivalent **Disable permission monitoring**. Paired tells you if this is needed.
 - [Homebrew](https://brew.sh) with:
   ```
   brew install scrcpy android-platform-tools
@@ -67,6 +68,7 @@ Versions before 1.1.0 can't update themselves: download the latest DMG once from
 ./build.sh            # builds build/Paired.app
 ./build.sh --install  # and copies it to /Applications
 ./dmg.sh              # makes build/Paired-<version>.dmg
+./test.sh             # checks how phone output is read (no phone needed)
 ```
 
 Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
@@ -90,6 +92,7 @@ Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 
 These come from Android or macOS, not Paired:
 
+- **Phone sound on Android 11** can only start while the phone is unlocked. If mirroring starts on the lock screen, sound joins once you unlock from the Mac.
 - **Lag-free needs the phone nearby.** Use the cable or have the phone on the same Wi-Fi as the Mac (iPhone Mirroring has the same rule). Over mobile data or a different network every frame crosses the internet, so expect some delay.
 - **Talking on cellular calls through the Mac's microphone** isn't possible without rooting the phone. You hear the caller on the Mac (if the phone allows call-audio capture) and speak into the phone or your earbuds. WhatsApp calls work fully in WhatsApp for Mac.
 - **Webcam**: Android's built-in USB webcam mode depends on the phone maker. Otherwise use an app like Camo.

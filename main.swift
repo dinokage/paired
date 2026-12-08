@@ -8,6 +8,7 @@ import AVFoundation
 import CoreMedia
 import QuartzCore
 import UserNotifications
+import Combine
 
 // Homebrew lives in /opt/homebrew on Apple silicon and /usr/local on Intel Macs.
 let BREW = ["/opt/homebrew", "/usr/local"].first { FileManager.default.isExecutableFile(atPath: $0 + "/bin/adb") } ?? "/opt/homebrew"
@@ -21,6 +22,25 @@ final class Model: ObservableObject {
     @Published var status = "Looking for your phone…"
     @Published var shown = false
     @Published var toolbar = false
+    @Published var controlBlocked = false
+}
+
+// Over the mirror while the phone refuses input, so ignored clicks aren't a mystery.
+struct ControlBanner: View {
+    var help: () -> Void
+    var body: some View {
+        Button(action: help) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text("Your phone is blocking clicks").font(.system(size: 12, weight: .medium))
+                Text("How to fix").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(.regularMaterial, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
 }
 
 // MARK: - Splash card
@@ -328,6 +348,7 @@ final class Session {
     let video = Video()
     var audio: Audio?
     private var videoConn: Conn?, audioConn: Conn?, controlConn: Conn?
+    private(set) var lateSound: Session?   // Android 11: sound started separately, once the phone is unlocked
     private var server: Process?
     private let port = UInt16.random(in: 27200 ... 27999)
     private let scid = UInt32.random(in: 1 ... 0x7fff_ffff)
@@ -342,7 +363,7 @@ final class Session {
 
     let wireless: Bool
     let controlOnly: Bool
-    let audioSource: String?   // audio-only session, e.g. "voice-call-downlink" for phone calls
+    let audioSource: String?   // audio-only session: "voice-call-downlink" for calls, "output" for phone sound
     init(serial: String, wireless: Bool, controlOnly: Bool = false, audioSource: String? = nil) {
         self.serial = serial; self.wireless = wireless; self.controlOnly = controlOnly; self.audioSource = audioSource
     }
@@ -685,7 +706,7 @@ final class Session {
         var args = ["-s", serial, "shell", "CLASSPATH=\(remote)", "app_process", "/", "com.genymobile.scrcpy.Server", version,
                     String(format: "scid=%08x", scid), "log_level=info", "tunnel_forward=true", "clipboard_autosync=true"]
         if let src = audioSource {
-            args += ["video=false", "control=false", "audio=true", "audio_codec=raw", "audio_source=\(src)", "power_on=false", "cleanup=false"]
+            args += ["video=false", "control=false", "audio=true", "audio_codec=\(src == "output" && wireless ? "aac" : "raw")", "audio_source=\(src)", "power_on=false", "cleanup=false"]
         } else if controlOnly {
             // Just the control channel: no screen capture, and never wake the phone.
             args += ["video=false", "audio=false", "power_on=false", "cleanup=false"]
@@ -702,7 +723,7 @@ final class Session {
                      "screen_off_timeout=1800000"]
         }
         p.arguments = args
-        let logName = audioSource != nil ? "Paired-call.log" : controlOnly ? "Paired-link.log" : "Paired.log"
+        let logName = audioSource == "output" ? "Paired-sound.log" : audioSource != nil ? "Paired-call.log" : controlOnly ? "Paired-link.log" : "Paired.log"
         let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/" + logName)
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let log = try? FileHandle(forWritingTo: logURL)
@@ -721,12 +742,13 @@ final class Session {
         guard let v = first else { throw NSError(domain: "Paired", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't start mirroring.\nUnplug and replug your phone."]) }
         if audioSource != nil {
             guard v.read(64) != nil, let codec = v.read(4)?.u32(0) else { throw NSError(domain: "Paired", code: 3) }
-            guard codec == 0x0072_6177 else {
+            let aac = codec == 0x0061_6163
+            guard codec == 0x0072_6177 || aac else {
                 throw NSError(domain: "Paired", code: 5, userInfo: [NSLocalizedDescriptionKey: "Your phone doesn't allow call audio to be captured."])
             }
             audioConn = v
             audio = Audio()
-            Thread { [weak self] in self?.audioLoop(v); self?.end() }.start()
+            Thread { [weak self] in self?.audioLoop(v, aac: aac); self?.end() }.start()
             return
         }
         if controlOnly {
@@ -749,8 +771,10 @@ final class Session {
         // waiting for audio hold up the picture.
         if let a = audioConn {
             Thread { [weak self] in
-                guard let ac = a.read(4)?.u32(0), ac == 0x0072_6177 || ac == 0x0061_6163 else {   // "raw" / "aac"
-                    clog("phone sound not available (needs Android 11 or later)"); return
+                guard let ac = a.read(4)?.u32(0) else { return }   // connection closed: the session is ending
+                guard ac == 0x0072_6177 || ac == 0x0061_6163 else {   // "raw" / "aac"
+                    self?.startSoundWhenUnlocked()
+                    return
                 }
                 // Create the player on the main thread, and only if the session hasn't been stopped meanwhile.
                 let player: Audio? = DispatchQueue.main.sync {
@@ -761,6 +785,37 @@ final class Session {
                 self?.audioLoop(a, aac: ac == 0x0061_6163, into: player)
             }.start()
         }
+    }
+
+    // Android 11 only lets sound be captured while the phone is unlocked, and mirroring often starts on the lock
+    // screen. Wait for the unlock, then start sound on its own.
+    private func startSoundWhenUnlocked() {
+        guard Session.adb(["-s", serial, "shell", "getprop", "ro.build.version.sdk"]) == "30" else {
+            clog("phone sound not available (needs Android 11 or later)"); return
+        }
+        clog("phone sound off: Android 11 shares it only while unlocked; waiting for the unlock")
+        var attempts = 0, unreadable = 0
+        var wait: UInt32 = 2
+        while !stopped && attempts < 3 && unreadable < 5 {
+            sleep(wait)
+            wait = min(wait + 1, 10)   // check less often the longer the phone stays locked
+            let policy = Session.adb(["-s", serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
+            let locked = PhoneOutput.lockScreenShowing(policy)
+            unreadable = locked == nil ? unreadable + 1 : 0
+            guard !stopped, locked == false else { continue }
+            attempts += 1
+            wait = 2
+            let sound = Session(serial: serial, wireless: wireless, audioSource: "output")
+            do { try sound.start() } catch { sound.stop(); continue }
+            DispatchQueue.main.async {
+                if self.stopped { sound.stop(); return }
+                sound.onEnd = { [weak self] in self?.lateSound = nil; clog("phone sound ended") }
+                self.lateSound = sound
+                clog("phone sound: on")
+            }
+            return
+        }
+        if !stopped { clog("phone sound: gave up (couldn't read the lock screen, or the phone refused)") }
     }
 
     private func videoLoop(_ c: Conn) {
@@ -829,6 +884,7 @@ final class Session {
     private(set) var stopped = false
     func stop() {
         stopped = true
+        lateSound?.stop(); lateSound = nil
         relayProcess?.terminate()   // the phone side exits by itself once the server's connections close
         videoConn?.shut(); audioConn?.shut(); controlConn?.shut()
         videoConn = nil; audioConn = nil; controlConn = nil
@@ -1124,6 +1180,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var splash: NSWindow!
     var mirror: MirrorWindow?
     var screen: ScreenView?
+    var blockedWatch: AnyCancellable?
     var session: Session?
     var signals: [DispatchSourceSignal] = []
     let started = Date()
@@ -1410,7 +1467,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.addSubview(drag)
         root.addSubview(sv)
         root.addSubview(bar)
-        for v in [drag, sv, bar] { v.translatesAutoresizingMaskIntoConstraints = false }
+        let banner = NSHostingView(rootView: ControlBanner { [weak self] in self?.companion.showControlHelp() })
+        root.addSubview(banner)
+        blockedWatch = model.$controlBlocked.sink { banner.isHidden = !$0 }
+        for v in [drag, sv, bar, banner] { v.translatesAutoresizingMaskIntoConstraints = false }
         NSLayoutConstraint.activate([
             drag.topAnchor.constraint(equalTo: root.topAnchor),
             drag.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -1423,6 +1483,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             bar.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
             bar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.86),
+            banner.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            banner.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -28),
         ])
         root.onHover = { [weak self] on in self?.model.toolbar = on }
         sv.onDrop = { [weak self] urls in self?.companion.send(urls) }

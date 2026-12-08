@@ -19,11 +19,13 @@ final class OnboardingModel: ObservableObject {
     @Published var settingsApplied = false
     @Published var showHelp = false
     @Published var copied = false
+    @Published var controlBlocked: Bool?
     let pages = 5
 
     private var timer: DispatchSourceTimer?
     private var central: CBCentralManager?
     private var preparing = false
+    private var ticks = 0
     weak var app: App?
 
     func next() { forward = true; if page < pages - 1 { withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { page += 1 } } }
@@ -43,6 +45,8 @@ final class OnboardingModel: ObservableObject {
     private func check() {
         let tools = FileManager.default.isExecutableFile(atPath: ADB) && FileManager.default.fileExists(atPath: SERVER_JAR)
         var state: Phone = .looking
+        var chosen: String?
+        ticks += 1
         if tools {
             let lines = Session.adb(["devices", "-l"], timeout: 5).split(separator: "\n").map(String.init).dropFirst()
             if let usb = lines.first(where: { $0.contains("usb:") && $0.split(separator: " ").dropFirst().first == "device" }),
@@ -50,6 +54,7 @@ final class OnboardingModel: ObservableObject {
                 var name = Session.adb(["-s", serial, "shell", "settings", "get", "global", "device_name"], timeout: 5)
                 if name.isEmpty || name == "null" { name = "your phone" }
                 state = .connected(name)
+                chosen = serial
                 prepare(serial)
             } else if lines.contains(where: { $0.contains("unauthorized") }) {
                 state = .unauthorized
@@ -58,7 +63,13 @@ final class OnboardingModel: ObservableObject {
                 var name = Session.adb(["-s", serial, "shell", "settings", "get", "global", "device_name"], timeout: 5)
                 if name.isEmpty || name == "null" { name = "your phone" }
                 state = .connected(name)
+                chosen = serial
             }
+        }
+        // Ask (about every 6 s) until the phone accepts input, so the row below clears once the switch is on.
+        var blocked = controlBlocked
+        if let serial = chosen, blocked != false, ticks % 4 == 1 {
+            blocked = PhoneOutput.inputBlocked(Session.adb(["-s", serial, "shell", "input keyevent 0 2>&1; echo done"], timeout: 5)) ?? blocked
         }
         let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).contains { $0.deviceClassMajor == 0x02 }
         UNUserNotificationCenter.current().getNotificationSettings { s in
@@ -66,6 +77,7 @@ final class OnboardingModel: ObservableObject {
             let b: Bool? = CBManager.authorization == .notDetermined ? nil : CBManager.authorization == .allowedAlways
             DispatchQueue.main.async {
                 self.toolsOK = tools
+                self.controlBlocked = blocked
                 if self.phone != state { withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { self.phone = state } }
                 self.notifications = n
                 self.bluetooth = b
@@ -346,6 +358,12 @@ private struct ConnectPage: View {
                 }
                 CheckRow(symbol: "smartphone", color: .green, title: phoneTitle, detail: phoneDetail) {
                     StatusMark(done: phoneDone)
+                }
+                if phoneDone == true && model.controlBlocked == true {
+                    CheckRow(symbol: "hand.raised.fill", color: .orange, title: "Allow control from this Mac",
+                             detail: "In Developer options, switch on USB debugging (Security settings) on Xiaomi, or Disable permission monitoring on OPPO.") {
+                        StatusMark(done: false)
+                    }
                 }
                 if phoneDone != true {
                     VStack(alignment: .leading, spacing: 6) {
