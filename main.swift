@@ -729,6 +729,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pendingApp: String?
     let companion = Companion()
     var clipTimer: Timer?
+    var useWatcher: Process?
+    var inUseWait = false
     var lastClipCount = NSPasteboard.general.changeCount
     var lastPhoneClip = ""
 
@@ -815,6 +817,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func closeMirror() {
         wantMirror = false
+        inUseWait = false
+        stopUseWatcher()
         if let s = session {
             s.onEnd = nil
             s.displayPower(true)
@@ -995,6 +999,77 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.invalidateShadow()
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
+        startUseWatcher(s.serial)
+    }
+
+    // MARK: one place at a time, like iPhone Mirroring
+    // Real touches, the power button or the fingerprint sensor on the phone mean you've picked it up:
+    // hand it back to you and pause here until you lock it. (Taps from the Mac never show up here.)
+    func startUseWatcher(_ serial: String) {
+        stopUseWatcher()
+        let script = """
+        devs=$(getevent -pl 2>/dev/null | awk '/^add device/{d=$4} /name:/{ if (tolower($0) ~ /touch|pmic|power|fp_input|fingerprint/) print d }' | tr '\\n' ' ')
+        exec getevent -lq $devs
+        """
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: ADB)
+        p.arguments = ["-s", serial, "shell", script]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let armed = Date().addingTimeInterval(1.5)
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let text = String(decoding: h.availableData, as: UTF8.self)
+            if text.isEmpty { h.readabilityHandler = nil; return }
+            guard Date() > armed else { return }
+            let hands = text.split(separator: "\n").contains {
+                $0.contains("ABS_MT_") || $0.contains("BTN_TOUCH") || $0.contains("KEY_POWER") || $0.contains("fp_input") || ($0.contains("EV_KEY") && !$0.contains("KEY_VOLUME"))
+            }
+            if hands { DispatchQueue.main.async { self?.phoneInUse() } }
+        }
+        try? p.run()
+        useWatcher = p
+    }
+
+    func stopUseWatcher() {
+        if let p = useWatcher, p.isRunning { p.terminate() }
+        useWatcher = nil
+    }
+
+    func phoneInUse() {
+        guard let s = session, !inUseWait else { return }
+        stopUseWatcher()
+        inUseWait = true
+        s.onEnd = nil
+        s.displayPower(true)                     // light the phone's own screen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            s.key(224)                           // WAKEUP, in case the power press put it to sleep
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { s.stop() }
+        }
+        session = nil
+        mirror?.orderOut(nil)
+        model.status = "\(model.name) is in use.\nLock your phone to continue here."
+        splash.alphaValue = 1
+        splash.makeKeyAndOrderFront(nil)
+        waitForLock(s.serial)
+    }
+
+    // Resume once the phone is locked again (screen off).
+    func waitForLock(_ serial: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard self.inUseWait, self.wantMirror else { self.inUseWait = false; return }
+            DispatchQueue.global().async {
+                let w = Session.adb(["-s", serial, "shell", "dumpsys power | grep -m1 mWakefulness="])
+                DispatchQueue.main.async {
+                    if w.contains("Asleep") || w.contains("Dozing") {
+                        self.inUseWait = false
+                        self.model.status = "Connecting…"
+                        self.poll()
+                    } else {
+                        self.waitForLock(serial)
+                    }
+                }
+            }
+        }
     }
 
     // Universal Clipboard. Phone -> Mac arrives from the server; Mac -> phone is checked twice a second.
@@ -1034,6 +1109,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func lost() {
+        stopUseWatcher()
         session = nil
         mirror?.orderOut(nil)
         guard wantMirror else { return }
