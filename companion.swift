@@ -1,0 +1,1017 @@
+// Companion: the "iPhone and Mac together" features. Runs in the menu bar even when the
+// mirror window is closed: phone notifications and calls on the Mac, battery, photos,
+// sending files, Find My, open at login. Everything goes over adb (USB or Tailscale).
+import AppKit
+import SwiftUI
+import UserNotifications
+import IOBluetooth
+import IOKit.ps
+
+func clog(_ m: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Paired-app.log")
+    let line = "\(Date()) \(m)\n"
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+    else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+}
+
+final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegate {
+    weak var app: App?
+    private var statusItem: NSStatusItem!
+    private let queue = DispatchQueue(label: "companion")
+    private var timer: DispatchSourceTimer?
+    private var callTimer: DispatchSourceTimer?
+    private var btTimer: DispatchSourceTimer?
+    private let btQueue = DispatchQueue(label: "bluetooth")
+    private var onBattery = false
+    private var btMisses = 0
+    // Like Apple's Continuity: only work while the phone is in Bluetooth range of this Mac.
+    private(set) var nearby = true
+    private(set) var btStatus = ""
+    var requireBluetooth: Bool {
+        get { defaults.object(forKey: "requireBluetooth") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "requireBluetooth") }
+    }
+    private let callQueue = DispatchQueue(label: "calls")
+    private var tickCount = 0
+    private var seen = Set<String>()
+    private var delivered: [String: [String]] = [:]   // phone notification key -> Mac notification ids
+    private var seeded = false
+    private var callState = 0
+    private var battery = ""
+    private var batteryLevel: Int?
+    private var charging = false
+    private var serial: String?
+    var link: Session?                 // background control link: clipboard + opening apps, no video
+    private var linkStarting = false
+    private var nowPlaying: (title: String, playing: Bool)?
+    private var photoWatch: String?    // newest camera file when "Take Photo" started
+    private var callAudio: Session?
+    private var markupWatch = 0
+    var callAudioOn: Bool {
+        get { defaults.object(forKey: "callAudio") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "callAudio") }
+    }
+    // Phone sound mode: ringer 0 silent, 1 vibrate, 2 ring. zen: 0 off, 1 priority only, 2 total silence, 3 alarms only.
+    private var ringer = 2
+    private var zen = 0
+    private var modeText: String {
+        if zen != 0 { return "Do Not Disturb" }
+        return ringer == 0 ? "Silent" : ringer == 1 ? "Vibrate" : "Ring"
+    }
+    private let defaults = UserDefaults.standard
+
+    var notify: Bool {
+        get { defaults.object(forKey: "notify") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "notify") }
+    }
+    var previews: Bool {
+        get { defaults.object(forKey: "previews") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "previews") }
+    }
+
+    func start() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.imagePosition = .imageLeading
+        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        updateStatusIcon()
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let answer = UNNotificationAction(identifier: "answer", title: "Answer", options: [])
+        let decline = UNNotificationAction(identifier: "decline", title: "Decline", options: [.destructive])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: "call", actions: [answer, decline], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "app", actions: [], intentIdentifiers: [], options: []),
+        ])
+        center.requestAuthorization(options: [.alert, .sound]) { ok, err in clog("notification permission: \(ok) \(err?.localizedDescription ?? "")") }
+
+        if !defaults.bool(forKey: "handlersSet"), let id = Bundle.main.bundleIdentifier {
+            for scheme in ["tel", "sms", "telprompt"] { LSSetDefaultHandlerForURLScheme(scheme as CFString, id as CFString) }
+            defaults.set(true, forKey: "handlersSet")
+        }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 3, leeway: .milliseconds(500))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+        let c = DispatchSource.makeTimerSource(queue: callQueue)
+        c.schedule(deadline: .now() + 2, repeating: 1, leeway: .milliseconds(200))
+        var callTicks = 0
+        c.setEventHandler { [weak self] in
+            guard let self, let s = self.serial, self.nearby else { return }
+            callTicks += 1
+            if self.onBattery && callTicks % 2 == 1 && self.callState == 0 { return }   // every 2 s on battery when idle
+            self.checkCall(s)
+        }
+        c.resume()
+        callTimer = c
+        if CommandLine.arguments.contains("--test-call") {   // preview the call banner without a real call
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.callPanel.ring(name: "Test Caller", detail: "Call on your phone", sound: false) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.callPanel.inCall(name: "Test Caller") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 11) { self.callPanel.dismiss() }
+        }
+        let b = DispatchSource.makeTimerSource(queue: btQueue)
+        b.schedule(deadline: .now(), repeating: 20, leeway: .seconds(5))
+        b.setEventHandler { [weak self] in self?.checkBluetooth() }
+        b.resume()
+        btTimer = b
+        callPanel.onAnswer = { [weak self] in self?.answer() }
+        callPanel.onDecline = { [weak self] in self?.callPanel.stopRing(); self?.decline() }
+    }
+
+    // MARK: finding the phone
+
+    private func adb(_ args: [String]) -> String { Session.adb(args) }
+
+    private func findPhone() -> String? {
+        let lines = adb(["devices"]).split(separator: "\n").dropFirst().map(String.init)
+        let ready = lines.filter { $0.hasSuffix("device") }.map { String($0.split(separator: "\t").first ?? "") }
+        if let usb = ready.first(where: { !$0.contains(":") }) { return usb }
+        if let tcp = ready.first { return tcp }
+        // Not connected: try the saved addresses every ~30 s.
+        guard tickCount % 10 == 0 else { return nil }
+        let addresses = DispatchQueue.main.sync { app?.addresses ?? [] }
+        for ip in addresses {
+            if adb(["connect", "\(ip):5555"]).contains("connected to"), adb(["-s", "\(ip):5555", "get-state"]) == "device" {
+                return "\(ip):5555"
+            }
+            _ = adb(["disconnect", "\(ip):5555"])
+        }
+        return nil
+    }
+
+    private func tick() {
+        tickCount += 1
+        onBattery = Companion.macOnBattery()
+        if onBattery && tickCount % 2 == 0 { return }   // every 6 s instead of 3 s on battery
+        guard nearby else {
+            // First run: learn the phone's name (over USB/Wi-Fi) so Bluetooth can recognise it.
+            if (DispatchQueue.main.sync { app?.model.name ?? "Phone" }) == "Phone", let s = findPhone() {
+                let n = adb(["-s", s, "shell", "settings", "get", "global", "device_name"])
+                if !n.isEmpty && n != "null" {
+                    DispatchQueue.main.async { self.app?.model.name = n; UserDefaults.standard.set(n, forKey: "name") }
+                    btQueue.async { self.checkBluetooth() }
+                }
+            }
+            if serial != nil { clog("paused: phone not in Bluetooth range") }
+            serial = nil
+            DispatchQueue.main.async { self.dropLink(); self.updateStatusIcon() }
+            return
+        }
+        let before = serial
+        serial = findPhone()
+        if serial != before {
+            clog("phone: \(serial ?? "not connected")")
+            if let s = serial {   // learn the phone's name (used for Bluetooth matching and the menu)
+                let n = adb(["-s", s, "shell", "settings", "get", "global", "device_name"])
+                if !n.isEmpty && n != "null" {
+                    DispatchQueue.main.async { self.app?.model.name = n; UserDefaults.standard.set(n, forKey: "name") }
+                }
+            }
+            DispatchQueue.main.async { self.updateStatusIcon() }
+        }
+        guard let s = serial else {
+            DispatchQueue.main.async { self.battery = ""; self.batteryLevel = nil; self.updateStatusIcon() }
+            return
+        }
+        let modes = adb(["-s", s, "shell", "settings get global mode_ringer; settings get global zen_mode"]).split(separator: "\n")
+        if modes.count == 2 {
+            let r = Int(modes[0].trimmingCharacters(in: .whitespaces)) ?? 2, z = Int(modes[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            if r != ringer || z != zen { clog("phone mode: ringer \(r), dnd \(z)") }
+            ringer = r; zen = z
+        }
+        if notify { checkNotifications(s) }
+        if tickCount % (onBattery ? 4 : 2) == 0 { checkMedia(s) }
+        let wireless = s.contains(":")
+        DispatchQueue.main.async { self.ensureLink(s, wireless: wireless) }
+        if tickCount % (onBattery ? 20 : 10) == 1 { checkBattery(s) }
+    }
+
+    // MARK: battery
+
+    private func checkBattery(_ s: String) {
+        let out = adb(["-s", s, "shell", "dumpsys", "battery"])
+        func field(_ k: String) -> String? {
+            out.split(separator: "\n").first { $0.trimmingCharacters(in: .whitespaces).hasPrefix(k + ":") }
+                .map { String($0.split(separator: ":", maxSplits: 1)[1]).trimmingCharacters(in: .whitespaces) }
+        }
+        guard let level = field("level") else { return }
+        let charging = field("AC powered") == "true" || field("USB powered") == "true" || field("Wireless powered") == "true"
+        let text = "\(level)%"
+        let symbol = charging ? "battery.100.bolt" : (Int(level) ?? 100) <= 20 ? "battery.25" : "iphone"
+        DispatchQueue.main.async {
+            self.battery = charging ? "\(text), charging" : text
+            self.batteryLevel = Int(level)
+            self.charging = charging
+            _ = symbol
+            self.updateStatusIcon()
+        }
+    }
+
+    // MARK: calls
+
+    // Phone calls: ring the Mac with an iPhone-style banner. Checked every second on its own timer.
+    let callPanel = CallPanel()
+    private var callName = ""
+    var lastDialed = ""
+
+    private func checkCall(_ s: String) {
+        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -m2 -E 'mCallState|mCallIncomingNumber'"])
+        let state = Int(out.split(separator: "\n").first { $0.contains("mCallState") }?.split(separator: "=").last ?? "0") ?? 0
+        let previous = callState
+        callState = state
+        guard state != previous else { return }
+        clog("call state \(previous) -> \(state)")
+        let blocked = zen == 2 || zen == 3
+
+        if state == 1 {   // ringing
+            let number = out.split(separator: "\n").first { $0.contains("mCallIncomingNumber") }?
+                .split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+            let who = lookup(s, number)
+            callName = who
+            if blocked { return }
+            let ring = ringer == 2 && zen == 0
+            let phone = DispatchQueue.main.sync { app?.model.name ?? "your phone" }
+            DispatchQueue.main.async {
+                self.callPanel.ring(name: who, detail: who != number && !number.isEmpty ? number : "Call on \(phone)", sound: ring)
+            }
+        } else if state == 2 {   // in a call (answered, or dialled from the Mac/phone)
+            if previous == 0 {
+                var number = lastDialed
+                if number.isEmpty {
+                    let t = adb(["-s", s, "shell", "dumpsys telecom | grep -m1 -oE 'tel:[+0-9]{5,}'"])
+                    number = t.replacingOccurrences(of: "tel:", with: "")
+                }
+                callName = number.isEmpty ? "Phone call" : lookup(s, number)
+            }
+            let name = callName
+            DispatchQueue.main.async {
+                if !blocked { self.callPanel.inCall(name: name) }
+                self.startCallAudio(s)
+            }
+        } else {   // call over
+            let missed = previous == 1
+            let name = callName
+            lastDialed = ""
+            DispatchQueue.main.async {
+                self.callPanel.dismiss()
+                self.stopCallAudio()
+            }
+            if missed && !blocked {
+                post(id: UUID().uuidString, title: "Missed call", subtitle: name, body: "", category: "app", package: nil, sound: false)
+            }
+        }
+    }
+
+    private func lookup(_ s: String, _ number: String) -> String {
+        guard !number.isEmpty else { return "Unknown caller" }
+        let safe = number.filter { "+0123456789".contains($0) }
+        let r = adb(["-s", s, "shell", "content", "query", "--uri", "content://com.android.contacts/phone_lookup/\(safe)", "--projection", "display_name"])
+        if let range = r.range(of: "display_name=") { return String(r[range.upperBound...].split(separator: "\n")[0]) }
+        return number
+    }
+
+    func answer() { if let s = serial { queue.async { _ = self.adb(["-s", s, "shell", "input", "keyevent", "KEYCODE_CALL"]) } } }
+    func decline() { if let s = serial { queue.async { _ = self.adb(["-s", s, "shell", "input", "keyevent", "KEYCODE_ENDCALL"]) } } }
+
+    // MARK: notifications
+
+    private static let skip: Set<String> = ["android", "com.android.systemui", "com.tailscale.ipn", "me.kavishdevar.librepods",
+                                             "com.google.android.dialer", "com.android.server.telecom", "com.oplus.battery",
+                                             "com.coloros.phonemanager"]
+    private static let names: [String: String] = [
+        "com.whatsapp": "WhatsApp", "com.instagram.android": "Instagram", "com.snapchat.android": "Snapchat",
+        "com.google.android.gm": "Gmail", "com.google.android.apps.messaging": "Messages", "com.discord": "Discord",
+        "com.microsoft.teams": "Teams", "com.linkedin.android": "LinkedIn", "com.microsoft.office.outlook": "Outlook",
+        "com.zoho.mail": "Zoho Mail", "in.swiggy.android": "Swiggy", "com.application.zomato.district": "District",
+        "com.phonepe.app": "PhonePe", "com.google.android.apps.nbu.paisa.user": "Google Pay", "com.truecaller": "Truecaller",
+        "com.spotify.music": "Spotify", "com.reddit.frontpage": "Reddit", "com.android.chrome": "Chrome",
+        "com.google.android.youtube": "YouTube", "com.ubercab": "Uber", "com.rapido.passenger": "Rapido",
+        "in.amazon.mShop.android.shopping": "Amazon", "com.github.android": "GitHub", "com.openai.chatgpt": "ChatGPT",
+        "com.android.shell": "Android", "com.google.android.apps.photos": "Google Photos",
+        "com.google.android.calendar": "Calendar", "com.google.android.apps.maps": "Maps",
+        "com.google.android.apps.tachyon": "Google Meet", "com.google.android.apps.bard": "Gemini",
+        "com.hdfcbank.payzapp": "PayZapp", "com.sbi.lotusintouch": "YONO SBI", "com.jio.myjio": "MyJio",
+    ]
+
+    static func appName(_ pkg: String) -> String {
+        names[pkg] ?? (pkg.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? pkg)
+    }
+
+    private func checkNotifications(_ s: String) {
+        let out = adb(["-s", s, "shell", "dumpsys notification --noredact | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=|when=|mIntercept='"])
+        guard out.contains("NotificationRecord(") else { return }
+        var fresh: [(key: String, phoneKey: String, pkg: String, title: String, text: String)] = []
+        var live = Set<String>()
+        for block in out.components(separatedBy: "NotificationRecord(").dropFirst() {
+            let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let head = lines.first ?? ""
+            func after(_ tag: String, in line: String) -> String? {
+                guard let r = line.range(of: tag) else { return nil }
+                return String(line[r.upperBound...].prefix { $0 != " " })
+            }
+            guard let pkg = after("pkg=", in: head), let key = after("key=", in: head) else { continue }
+            if Companion.skip.contains(pkg) { continue }
+            if head.contains("ONGOING_EVENT") || head.contains("FOREGROUND_SERVICE") || head.contains("GROUP_SUMMARY") { continue }
+            let intercepted = lines.contains { $0.trimmingCharacters(in: .whitespaces) == "mIntercept=true" }
+            func extra(_ name: String) -> String? {
+                for l in lines.prefix(80) {
+                    let t = l.trimmingCharacters(in: .whitespaces)
+                    guard t.hasPrefix(name + "="), let open = t.firstIndex(of: "(") else { continue }
+                    var v = String(t[t.index(after: open)...])
+                    if v.hasSuffix(")") { v.removeLast() }
+                    return v
+                }
+                return nil
+            }
+            let when = lines.prefix(40).first { $0.contains("when=") }.flatMap { after("when=", in: $0) } ?? ""
+            let title = extra("android.title") ?? ""
+            let text = extra("android.bigText") ?? extra("android.text") ?? ""
+            if title.isEmpty && text.isEmpty { continue }
+            live.insert(key)
+            let id = "\(key)|\(when)|\(text.hashValue)"
+            // Still remember it, so switching the mode back doesn't replay old ones.
+            if seen.insert(id).inserted && !(zen != 0 && intercepted) { fresh.append((id, key, pkg, title, text)) }
+        }
+        // Cleared or read on the phone -> remove it from the Mac too, like an iPhone does.
+        let gone = delivered.keys.filter { !live.contains($0) }
+        if !gone.isEmpty {
+            let ids = gone.flatMap { delivered[$0] ?? [] }
+            gone.forEach { delivered[$0] = nil }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+            clog("cleared \(ids.count) on the Mac (gone from the phone)")
+        }
+        if !seeded { seeded = true; clog("seeded with \(seen.count) existing notifications"); return }
+        if !fresh.isEmpty { clog("new phone notifications: \(fresh.count) (mode \(modeText))") }
+        if ringer == 0 || zen == 2 || zen == 3 { return }   // silent: calls only   // don't replay everything already on the phone
+        for n in fresh.prefix(5) {
+            delivered[n.phoneKey, default: []].append(n.key)
+            post(id: n.key, title: Companion.appName(n.pkg), subtitle: n.title,
+                 body: previews ? n.text : "New notification", category: "app", package: n.pkg, sound: ringer == 2 && zen == 0)
+        }
+        if seen.count > 2000 { seen.removeAll(); seeded = false }
+    }
+
+    private func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.subtitle = subtitle
+        c.body = body
+        c.sound = sound ? .default : nil
+        c.categoryIdentifier = category
+        if let package {
+            c.userInfo = ["package": package]
+            c.threadIdentifier = package          // stack by app, like an iPhone
+        }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil)) { err in
+            clog("posted '\(title)': \(err?.localizedDescription ?? "ok")")
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound, .list])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        let pkg = response.notification.request.content.userInfo["package"] as? String
+        DispatchQueue.main.async {
+            switch response.actionIdentifier {
+            case "answer": self.answer()
+            case "decline": self.decline()
+            default:
+                if response.notification.request.content.categoryIdentifier == "call" { self.app?.openMirror() }
+                else { self.app?.openMirror(app: pkg) }
+            }
+        }
+        done()
+    }
+
+    // MARK: power and Bluetooth presence
+
+    static func macOnBattery() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return false }
+        return type == kIOPMBatteryPowerKey
+    }
+
+    private func phoneDevice() -> IOBluetoothDevice? {
+        let name = DispatchQueue.main.sync { app?.model.name ?? "" }
+        let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        if btStatus.isEmpty || btStatus.hasPrefix("Pair") {
+            clog("bluetooth: \(paired.count) paired devices, \(paired.filter { $0.deviceClassMajor == 0x02 }.count) phones, looking for '\(name)'")
+        }
+        return paired.first { $0.name == name }
+            ?? { let phones = paired.filter { $0.deviceClassMajor == 0x02 }; return phones.count == 1 ? phones[0] : nil }()
+    }
+
+    // Every 20 s (40 s on battery) briefly page the phone over Bluetooth to see if it's in range.
+    private func checkBluetooth() {
+        if onBattery, Int(Date().timeIntervalSince1970 / 20) % 2 == 1 { return }
+        guard requireBluetooth else { setNearby(true, "Bluetooth check off"); return }
+        guard let dev = phoneDevice() else {
+            setNearby(false, "Pair your phone with this Mac over Bluetooth"); return
+        }
+        var here = dev.isConnected()
+        if !here {
+            here = dev.openConnection() == kIOReturnSuccess
+            if here { dev.closeConnection() }
+        }
+        if here { btMisses = 0; setNearby(true, "In Bluetooth range") }
+        else {
+            btMisses += 1
+            if btMisses >= 2 { setNearby(false, "Not in Bluetooth range") }   // two misses in a row, so a blip doesn't cut you off
+        }
+    }
+
+    private func setNearby(_ value: Bool, _ status: String) {
+        let changed = value != nearby || btStatus.isEmpty
+        nearby = value
+        btStatus = status
+        if changed {
+            clog("bluetooth: \(status)")
+            DispatchQueue.main.async { self.updateStatusIcon() }
+            DispatchQueue.main.async { if !value { self.callPanel.dismiss(); self.app?.phoneWentAway() } }
+        }
+    }
+
+    private func dropLink() {
+        link?.onEnd = nil
+        link?.stop()
+        link = nil
+    }
+
+    @objc func toggleBluetooth() {
+        requireBluetooth.toggle()
+        btQueue.async { self.btMisses = 0; self.checkBluetooth() }
+    }
+    @objc func openBluetoothSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
+    }
+
+    // MARK: call audio on the Mac (hear the other person through the Mac; your voice still goes into the phone's mic)
+
+    private func startCallAudio(_ s: String) {
+        guard callAudioOn, callAudio == nil else { return }
+        let a = Session(serial: s, wireless: s.contains(":"), audioSource: "voice-call-downlink")
+        callAudio = a
+        a.onEnd = { [weak self] in if self?.callAudio === a { self?.callAudio = nil } }
+        queue.async {
+            do { try a.start(); clog("call audio on Mac: started") } catch {
+                clog("call audio on Mac: \(error.localizedDescription)")
+                a.stop()
+                DispatchQueue.main.async { if self.callAudio === a { self.callAudio = nil } }
+                self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
+                          body: (error as NSError).localizedDescription, category: "app", package: nil, sound: false)
+            }
+        }
+    }
+
+    private func stopCallAudio() {
+        callAudio?.onEnd = nil
+        callAudio?.stop()
+        callAudio = nil
+    }
+
+    @objc func toggleCallAudio() { callAudioOn.toggle() }
+
+    // MARK: Sketch and Markup stand-ins
+
+    // Instant screenshot of the phone, straight onto the Mac clipboard.
+    @objc func copyPhoneScreen() {
+        guard let s = serial else { return }
+        queue.async {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: ADB)
+            p.arguments = ["-s", s, "exec-out", "screencap", "-p"]
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                guard let img = NSImage(data: data), img.size.width > 0 else { return }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.writeObjects([img])
+            }
+            self.post(id: UUID().uuidString, title: "Phone screen copied", subtitle: "", body: "Paste it anywhere on your Mac.",
+                      category: "app", package: nil, sound: false)
+        }
+    }
+
+    // Send an image or PDF to the phone, edit it there (finger drawing, crop, text), and get the result back.
+    @objc func markUpOnPhone() {
+        guard let s = serial else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image, .pdf]
+        panel.prompt = "Mark Up on Phone"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        queue.async {
+            let name = file.lastPathComponent
+            let dest = "/sdcard/Pictures/Markup/" + name
+            _ = self.adb(["-s", s, "shell", "mkdir -p /sdcard/Pictures/Markup; touch /data/local/tmp/pm-marker"])
+            _ = self.adb(["-s", s, "push", file.path, dest])
+            DispatchQueue.main.async { self.app?.session?.scanFile(dest); self.link?.scanFile(dest) }
+            sleep(2)
+            let type = file.pathExtension.lowercased() == "pdf" ? "application/pdf" : "image/*"
+            let uri = self.adb(["-s", s, "shell", "content query --uri content://media/external/file --projection _id --where \"_data='\(dest)'\""])
+            let id = uri.components(separatedBy: "_id=").last?.prefix { $0.isNumber } ?? ""
+            let target = id.isEmpty ? "file://" + dest : "content://media/external/file/\(id)"
+            _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.EDIT -t \(type) -d \(Companion.q(target)) --grant-read-uri-permission --grant-write-uri-permission"])
+            DispatchQueue.main.async { self.app?.openMirror() }
+            self.watchForEdits(s, original: name)
+        }
+    }
+
+    // Open the phone's Notes so you can sketch with your finger; the next saved image comes back to the Mac.
+    @objc func sketchOnPhone() {
+        guard let s = serial else { return }
+        queue.async {
+            _ = self.adb(["-s", s, "shell", "touch /data/local/tmp/pm-marker"])
+            let notes = ["com.coloros.note", "com.samsung.android.app.notes", "com.google.android.keep"]
+                .first { !self.adb(["-s", s, "shell", "pm path \($0)"]).isEmpty } ?? "com.google.android.keep"
+            DispatchQueue.main.async { self.app?.openMirror(app: notes) }
+            self.watchForEdits(s, original: nil)
+        }
+    }
+
+    private func watchForEdits(_ s: String, original: String?) {
+        markupWatch += 1
+        let mine = markupWatch
+        for _ in 0 ..< 300 {   // up to 10 minutes
+            sleep(2)
+            guard markupWatch == mine else { return }
+            let found = adb(["-s", s, "shell", "find /sdcard/Pictures /sdcard/DCIM /sdcard/Download /sdcard/Documents -type f -newer /data/local/tmp/pm-marker \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.pdf' -o -iname '*.webp' \\) 2>/dev/null"])
+                .split(separator: "\n").map(String.init).filter { !$0.hasSuffix("/" + (original ?? "\u{0}")) }
+            guard let path = found.first else { continue }
+            sleep(2)
+            let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("From Phone")
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let dest = folder.appendingPathComponent((path as NSString).lastPathComponent)
+            _ = adb(["-s", s, "pull", "-a", path, dest.path])
+            DispatchQueue.main.async {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if let img = NSImage(contentsOf: dest) { pb.writeObjects([img, dest as NSURL]) } else { pb.writeObjects([dest as NSURL]) }
+            }
+            post(id: UUID().uuidString, title: "Back from your phone", subtitle: dest.lastPathComponent,
+                 body: "Copied to the clipboard, and saved in Downloads › From Phone.", category: "app", package: nil, sound: false)
+            return
+        }
+    }
+
+    // MARK: background link (Universal Clipboard while the window is closed)
+
+    private func ensureLink(_ s: String, wireless: Bool) {
+        guard link == nil, !linkStarting else { return }
+        linkStarting = true
+        let l = Session(serial: s, wireless: wireless, controlOnly: true)
+        l.onClipboard = { [weak self] text in self?.app?.phoneClipboard(text) }
+        l.onEnd = { [weak self] in
+            guard let self else { return }
+            if self.link === l { self.link = nil; clog("link ended") }
+        }
+        queue.async {
+            do {
+                try l.start()
+                DispatchQueue.main.async { self.link = l; self.linkStarting = false; clog("link up: \(s)") }
+            } catch {
+                l.stop()
+                DispatchQueue.main.async { self.linkStarting = false }
+            }
+        }
+    }
+
+    // MARK: Now Playing (phone media in the menu bar)
+
+    private func checkMedia(_ s: String) {
+        let out = adb(["-s", s, "shell", "dumpsys", "media_session"])
+        var found: (String, Bool)?
+        for block in out.components(separatedBy: "package=").dropFirst() {
+            let pkg = String(block.prefix { !$0.isWhitespace })
+            if pkg.contains("telecom") { continue }
+            guard let d = block.range(of: "description=") else { continue }
+            let desc = String(block[d.upperBound...].prefix { $0 != "\n" }).trimmingCharacters(in: .whitespaces)
+            if desc.isEmpty || desc == "null" || desc.hasPrefix("null, null") { continue }
+            let state = block.range(of: "state=PlaybackState {state=").map { String(block[$0.upperBound...].prefix(12)) } ?? ""
+            let playing = state.hasPrefix("3") || state.hasPrefix("PLAYING")
+            let paused = state.hasPrefix("2") || state.hasPrefix("PAUSED")
+            if playing || paused {
+                let parts = desc.components(separatedBy: ", ").filter { $0 != "null" && !$0.isEmpty }
+                found = (parts.prefix(2).joined(separator: " — "), playing)
+                if playing { break }
+            }
+        }
+        DispatchQueue.main.async { self.nowPlaying = found.map { (title: $0.0, playing: $0.1) } }
+    }
+
+    private func mediaKey(_ code: Int) {
+        guard let s = serial else { return }
+        queue.async {
+            _ = self.adb(["-s", s, "shell", "input", "keyevent", "\(code)"])
+            self.checkMedia(s)
+        }
+    }
+    @objc func playPause() { mediaKey(85) }
+    @objc func nextTrack() { mediaKey(87) }
+    @objc func previousTrack() { mediaKey(88) }
+
+    // MARK: calls and texts from the Mac
+
+    private static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    func call(_ raw: String) {
+        let number = raw.filter { "+0123456789*#".contains($0) }
+        guard !number.isEmpty else { return }
+        guard let s = serial else { post(id: UUID().uuidString, title: "Phone not connected", subtitle: "", body: "Couldn't call \(number).", category: "app", package: nil); return }
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Call \(number)?"
+        a.informativeText = "The call is made from \(app?.model.name ?? "your phone"). Talk on the phone or your AirPods."
+        a.addButton(withTitle: "Call")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        lastDialed = number
+        let uri = "tel:" + number.replacingOccurrences(of: "#", with: "%23")
+        queue.async { _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.CALL -d \(Companion.q(uri))"]) }
+        app?.openMirror()
+    }
+
+    func text(_ raw: String) {
+        let number = raw.split(separator: "?").first.map { String($0).filter { "+0123456789,".contains($0) } } ?? ""
+        guard let s = serial else { return }
+        queue.async { _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.SENDTO -d \(Companion.q("sms:" + number))"]) }
+        app?.openMirror()
+    }
+
+    let dialer = DialerWindow()
+
+    // The Phone window: contacts from the phone plus a keypad. Clicking a contact or the green button calls.
+    @objc func openDialer() {
+        dialer.show { [weak self] number in self?.placeCall(number) }
+        guard let s = serial else { return }
+        dialer.model.loading = true
+        queue.async {
+            let out = self.adb(["-s", s, "shell", "content query --uri content://com.android.contacts/data/phones --projection display_name:data1"])
+            var seen = Set<String>(), list: [Contact] = []
+            for line in out.split(separator: "\n") {
+                guard let n = line.range(of: "display_name="), let d = line.range(of: ", data1=") else { continue }
+                let name = String(line[n.upperBound ..< d.lowerBound])
+                let number = String(line[d.upperBound...]).trimmingCharacters(in: .whitespaces)
+                let key = name + number.filter(\.isNumber)
+                if !number.isEmpty, seen.insert(key).inserted { list.append(Contact(name: name, number: number)) }
+            }
+            list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            DispatchQueue.main.async { self.dialer.model.contacts = list; self.dialer.model.loading = false }
+        }
+    }
+
+    // Call without the confirmation dialog (used by the Phone window, where you already chose).
+    func placeCall(_ raw: String) {
+        let number = raw.filter { "+0123456789*#".contains($0) }
+        guard !number.isEmpty, let s = serial else { return }
+        lastDialed = number
+        let uri = "tel:" + number.replacingOccurrences(of: "#", with: "%23")
+        queue.async { _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.CALL -d \(Companion.q(uri))"]) }
+    }
+
+    @objc func callPrompt() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Call from your phone"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "Phone number"
+        a.accessoryView = field
+        a.addButton(withTitle: "Next")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        if a.runModal() == .alertFirstButtonReturn { call(field.stringValue) }
+    }
+
+    // MARK: Handoff (Mac browser -> phone)
+
+    @objc func sendPageToPhone() {
+        guard let s = serial else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        var url: String?
+        let script: String? = {
+            switch front {
+            case "com.apple.Safari": return "tell application id \"com.apple.Safari\" to return URL of front document"
+            case "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser", "com.vivaldi.Vivaldi":
+                return "tell application id \"\(front)\" to return URL of active tab of front window"
+            default: return nil
+            }
+        }()
+        if let script, let r = NSAppleScript(source: script)?.executeAndReturnError(nil).stringValue { url = r }
+        if url == nil, let c = NSPasteboard.general.string(forType: .string), c.hasPrefix("http") { url = c }
+        guard let link = url, link.hasPrefix("http") else {
+            post(id: UUID().uuidString, title: "Nothing to hand off", subtitle: "", body: "Open a page in your browser first.", category: "app", package: nil)
+            return
+        }
+        queue.async { _ = self.adb(["-s", s, "shell", "am start -a android.intent.action.VIEW -d \(Companion.q(link))"]) }
+        post(id: UUID().uuidString, title: "Opened on your phone", subtitle: "", body: link, category: "app", package: nil, sound: false)
+    }
+
+    // MARK: Continuity Camera (take a photo with the phone, get it on the Mac)
+
+    @objc func takePhoto() {
+        guard let s = serial else { return }
+        queue.async {
+            let newest = self.adb(["-s", s, "shell", "ls -t /sdcard/DCIM/Camera | head -1"])
+            self.photoWatch = newest
+            DispatchQueue.main.async { self.app?.openMirror() }
+            _ = self.adb(["-s", s, "shell", "am start -a android.media.action.STILL_IMAGE_CAMERA"])
+            for _ in 0 ..< 90 {
+                sleep(2)
+                guard self.photoWatch == newest else { return }
+                let now = self.adb(["-s", s, "shell", "ls -t /sdcard/DCIM/Camera | head -1"])
+                guard !now.isEmpty, now != newest else { continue }
+                sleep(2)   // let the camera finish writing
+                let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("From Phone")
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let dest = folder.appendingPathComponent(now)
+                _ = self.adb(["-s", s, "pull", "-a", "/sdcard/DCIM/Camera/" + now, dest.path])
+                self.photoWatch = nil
+                DispatchQueue.main.async {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    if let img = NSImage(contentsOf: dest) { pb.writeObjects([img, dest as NSURL]) } else { pb.writeObjects([dest as NSURL]) }
+                }
+                self.post(id: UUID().uuidString, title: "Photo from your phone", subtitle: now,
+                          body: "Copied to the clipboard, and saved in Downloads › From Phone.", category: "app", package: nil, sound: false)
+                return
+            }
+            self.photoWatch = nil
+        }
+    }
+
+    // MARK: Instant Hotspot (opens the phone's Hotspot screen; Android doesn't allow switching it on remotely)
+
+    @objc func openHotspot() {
+        guard let s = serial else { return }
+        app?.openMirror()
+        queue.async { _ = self.adb(["-s", s, "shell", "am start -a android.settings.TETHER_SETTINGS"]) }
+    }
+
+    // MARK: files and photos (AirDrop-style)
+
+    func send(_ urls: [URL]) {
+        guard let s = serial else { post(id: UUID().uuidString, title: "Paired", subtitle: "Phone not connected", body: "Plug it in or check Tailscale.", category: "app", package: nil); return }
+        queue.async {
+            var sent = 0, apps = 0
+            for u in urls {
+                if u.pathExtension.lowercased() == "apk" {
+                    if self.adb(["-s", s, "install", "-r", u.path]).contains("Success") { apps += 1 }
+                } else {
+                    let dest = "/sdcard/Download/" + u.lastPathComponent
+                    if self.adb(["-s", s, "push", u.path, dest]).contains("pushed") {
+                        sent += 1
+                        DispatchQueue.main.async { self.app?.session?.scanFile(dest) }
+                    }
+                }
+            }
+            var parts: [String] = []
+            if sent > 0 { parts.append("\(sent) file\(sent == 1 ? "" : "s") saved to Downloads") }
+            if apps > 0 { parts.append("\(apps) app\(apps == 1 ? "" : "s") installed") }
+            self.post(id: UUID().uuidString, title: "Sent to your phone", subtitle: "",
+                      body: parts.isEmpty ? "Nothing could be sent." : parts.joined(separator: ", "), category: "app", package: nil)
+        }
+    }
+
+    @objc func sendFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.prompt = "Send"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK { send(panel.urls) }
+    }
+
+    @objc func importPhotos() {
+        guard let s = serial else { return }
+        let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("From Phone")
+        queue.async {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let list = self.adb(["-s", s, "shell", "ls -t /sdcard/DCIM/Camera/* /sdcard/Pictures/Screenshots/* 2>/dev/null | head -20"])
+            var got = 0
+            for path in list.split(separator: "\n").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !path.isEmpty {
+                let dest = folder.appendingPathComponent((path as NSString).lastPathComponent)
+                if FileManager.default.fileExists(atPath: dest.path) { continue }
+                if self.adb(["-s", s, "pull", "-a", path, dest.path]).contains("pulled") { got += 1 }
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(folder) }
+            self.post(id: UUID().uuidString, title: "Photos from your phone", subtitle: "",
+                      body: got == 0 ? "You already have the latest ones." : "\(got) new in Downloads › From Phone", category: "app", package: nil)
+        }
+    }
+
+    @objc func findPhone(_ sender: Any?) { NSWorkspace.shared.open(URL(string: "https://www.google.com/android/find")!) }
+    @objc func openPhone() { app?.openMirror() }
+    @objc func openMessages() { NSWorkspace.shared.open(URL(string: "https://messages.google.com/web")!) }
+    @objc func openWhatsApp() { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/WhatsApp.app")) }
+    @objc func toggleNotify() { notify.toggle() }
+    @objc func togglePreviews() { previews.toggle() }
+
+    // Open at login: a LaunchAgent that starts the app quietly in the menu bar.
+    private var agentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(Bundle.main.bundleIdentifier ?? "paired").plist")
+    }
+    private var loginEnabled: Bool { FileManager.default.fileExists(atPath: agentURL.path) }
+    @objc func toggleLogin() {
+        if loginEnabled {
+            try? FileManager.default.removeItem(at: agentURL)
+        } else {
+            let exe = Bundle.main.executablePath ?? ""
+            let plist: [String: Any] = ["Label": Bundle.main.bundleIdentifier ?? "paired", "ProgramArguments": [exe, "--background"], "RunAtLoad": true]
+            try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            (plist as NSDictionary).write(to: agentURL, atomically: true)
+        }
+    }
+
+    // MARK: menu bar
+
+    // A phone glyph (dimmed when the phone isn't reachable) and the phone's battery, like the Mac's own battery item.
+    func updateStatusIcon() {
+        guard let b = statusItem?.button else { return }
+        let connected = serial != nil && nearby
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let name = connected ? (charging ? "iphone.radiowaves.left.and.right" : "iphone") : "iphone.slash"
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Paired")?.withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        b.image = img
+        b.appearsDisabled = !connected
+        if connected, let l = batteryLevel {
+            b.title = " \(l)%"
+            b.toolTip = "\(app?.model.name ?? "Phone") · \(l)%\(charging ? ", charging" : "") · \(modeText)"
+        } else {
+            b.title = ""
+            b.toolTip = connected ? "Paired" : "Paired: phone not connected"
+        }
+    }
+
+    private var connectionText: String {
+        guard let s = serial else { return requireBluetooth && !nearby ? btStatus : "Not connected" }
+        if !s.contains(":") { return "USB" }
+        return s.hasPrefix("100.") ? "Tailscale" : "Wi-Fi"
+    }
+
+    private func item(_ title: String, _ symbol: String, _ sel: Selector, enabled: Bool = true, key: String = "") -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: enabled ? sel : nil, keyEquivalent: key)
+        i.target = self
+        i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        return i
+    }
+
+    private func toggle(_ title: String, _ sel: Selector, _ on: Bool) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        i.target = self
+        i.state = on ? .on : .off
+        return i
+    }
+
+    private func section(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+    }
+
+    private func hosted<V: View>(_ view: V, height: CGFloat) -> NSMenuItem {
+        let host = NSHostingView(rootView: view.frame(width: 320, height: height))
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: height)
+        let i = NSMenuItem()
+        i.view = host
+        return i
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let ready = serial != nil && nearby
+        let header = MenuHeader(name: app?.model.name ?? "Phone", connected: ready, connection: connectionText,
+                                mode: ready ? modeText : "", battery: ready ? batteryLevel : nil, charging: charging)
+        menu.addItem(hosted(header, height: 60))
+
+        if let np = nowPlaying, ready {
+            menu.addItem(.separator())
+            menu.addItem(hosted(NowPlayingView(title: np.title, playing: np.playing,
+                                               previous: { [weak self] in self?.previousTrack() },
+                                               playPause: { [weak self] in self?.playPause() },
+                                               next: { [weak self] in self?.nextTrack() }), height: 44))
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
+        menu.addItem(.separator())
+        menu.addItem(section("Phone"))
+        menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))
+        menu.addItem(item("Messages on the Web", "message.fill", #selector(openMessages)))
+        menu.addItem(item("WhatsApp", "bubble.left.and.bubble.right.fill", #selector(openWhatsApp)))
+        menu.addItem(item("Personal Hotspot", "personalhotspot", #selector(openHotspot), enabled: ready))
+
+        menu.addItem(.separator())
+        menu.addItem(section("Share"))
+        menu.addItem(item("Send Files to Phone…", "square.and.arrow.up", #selector(sendFiles), enabled: ready))
+        menu.addItem(item("Import Recent Photos", "photo.on.rectangle", #selector(importPhotos), enabled: ready))
+        menu.addItem(item("Open This Page on Phone", "safari", #selector(sendPageToPhone), enabled: ready))
+        menu.addItem(item("Take Photo with Phone", "camera.fill", #selector(takePhoto), enabled: ready))
+        menu.addItem(item("Copy Phone Screen", "rectangle.on.rectangle", #selector(copyPhoneScreen), enabled: ready))
+        menu.addItem(item("Mark Up on Phone…", "pencil.tip.crop.circle", #selector(markUpOnPhone), enabled: ready))
+        menu.addItem(item("Sketch on Phone", "scribble", #selector(sketchOnPhone), enabled: ready))
+
+        menu.addItem(.separator())
+        menu.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
+        if requireBluetooth && !nearby {
+            menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))
+        }
+
+        let settings = NSMenu()
+        settings.addItem(toggle("Show Phone Notifications", #selector(toggleNotify), notify))
+        settings.addItem(toggle("Show Message Previews", #selector(togglePreviews), previews))
+        settings.addItem(toggle("Play Call Audio on Mac", #selector(toggleCallAudio), callAudioOn))
+        settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
+        settings.addItem(.separator())
+        settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
+        let si = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        si.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        si.submenu = settings
+        menu.addItem(si)
+
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit Paired", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+    }
+}
+
+// MARK: - Menu bar views
+
+struct MenuHeader: View {
+    let name: String
+    let connected: Bool
+    let connection: String
+    let mode: String
+    let battery: Int?
+    let charging: Bool
+
+    var body: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle().fill(connected ? Color.accentColor : Color.secondary.opacity(0.35))
+                Image(systemName: connected ? "iphone" : "iphone.slash")
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+            }
+            .frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                Text([connection, mode].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            if let b = battery {
+                HStack(spacing: 5) {
+                    Text("\(b)%").font(.system(size: 12, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 3).stroke(Color.secondary.opacity(0.6), lineWidth: 1).frame(width: 24, height: 12)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(b <= 20 && !charging ? Color.red : charging ? Color.green : Color.primary.opacity(0.75))
+                            .frame(width: max(2, 20 * CGFloat(b) / 100), height: 8).padding(.leading, 2)
+                        if charging {
+                            Image(systemName: "bolt.fill").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
+                                .frame(width: 24, height: 12)
+                        }
+                    }
+                }
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+}
+
+struct NowPlayingView: View {
+    let title: String
+    let playing: Bool
+    let previous: () -> Void
+    let playPause: () -> Void
+    let next: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "music.note").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 20)
+            Text(title).font(.system(size: 12)).lineLimit(1)
+            Spacer(minLength: 6)
+            Group {
+                Button(action: previous) { Image(systemName: "backward.fill") }
+                Button(action: playPause) { Image(systemName: playing ? "pause.fill" : "play.fill") }
+                Button(action: next) { Image(systemName: "forward.fill") }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+        }
+        .padding(.horizontal, 14)
+    }
+}
