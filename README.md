@@ -10,7 +10,7 @@ Not affiliated with Apple or Google.
 
 | | |
 |---|---|
-| **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac. Works over USB or wirelessly. |
+| **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac. Works over USB or wirelessly. Like iPhone Mirroring, it takes turns with the phone: pick up the phone and the Mac pauses; lock it and the Mac continues. |
 | **Notifications** | Phone notifications appear on the Mac, grouped by app. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
 | **Calls** | The Mac rings with an incoming-call banner (Answer / Decline), then shows an in-call panel. Call from the Mac with **Call a Number…** or by clicking any phone number. The caller's voice can play on the Mac (see Limits). Missed calls become notifications. |
 | **Universal Clipboard** | Copy on one, paste on the other, in both directions. |
@@ -19,6 +19,7 @@ Not affiliated with Apple or Google.
 | **Markup and Sketch** | Send an image or PDF to the phone, edit it with your finger, get it back. **Copy Phone Screen** to the clipboard. |
 | **Now Playing** | Phone media in the menu bar, with play / pause / skip. |
 | **Battery** | Phone battery in the menu bar. |
+| **Connection** | The menu bar shows how the phone is reached: USB, Same Wi-Fi, or Mobile data / Other Wi-Fi (may lag). Over slow links Paired switches to a lighter stream automatically. |
 | **Proximity** | Optional: only works while the phone is in Bluetooth range of the Mac, like Continuity. |
 | **Find My** | Opens Google Find Hub. |
 
@@ -31,7 +32,7 @@ Not affiliated with Apple or Google.
   brew install scrcpy android-platform-tools
   ```
   Paired uses the scrcpy server that Homebrew installs. Nothing is downloaded at run time.
-- Optional: [Tailscale](https://tailscale.com) on both devices, to use the phone away from the cable and your Wi-Fi.
+- Optional: [Tailscale](https://tailscale.com) on both devices, to use the phone away from the cable and your Wi-Fi. Paired finds your phone on your own Tailscale account even if its address changes, and checks the phone's serial number before connecting.
 
 ## Install
 
@@ -67,6 +68,7 @@ Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 
 These come from Android or macOS, not Paired:
 
+- **Lag-free needs the phone nearby.** Use the cable or have the phone on the same Wi-Fi as the Mac (iPhone Mirroring has the same rule). Over mobile data or a different network every frame crosses the internet, so expect some delay.
 - **Talking on cellular calls through the Mac's microphone** isn't possible without rooting the phone. You hear the caller on the Mac (if the phone allows call-audio capture) and speak into the phone or your earbuds. WhatsApp calls work fully in WhatsApp for Mac.
 - **Webcam**: Android's built-in USB webcam mode depends on the phone maker. Otherwise use an app like Camo.
 - **Instant Hotspot** opens the phone's hotspot screen; Android doesn't allow switching it on remotely.

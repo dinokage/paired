@@ -133,13 +133,14 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if let usb = ready.first(where: { !$0.contains(":") }) { return usb }
         if let tcp = ready.first { return tcp }
         // Not connected: try the saved addresses every ~30 s.
-        guard tickCount % 10 == 0 else { return nil }
-        let addresses = DispatchQueue.main.sync { app?.addresses ?? [] }
-        for ip in addresses {
-            if adb(["connect", "\(ip):5555"]).contains("connected to"), adb(["-s", "\(ip):5555", "get-state"]) == "device" {
-                return "\(ip):5555"
+        guard tickCount % 10 == 1 else { return nil }   // odd ticks: on battery only odd ticks run
+        let known = DispatchQueue.main.sync { app?.addresses ?? [] }
+        let found = Session.tailscalePhones().filter { !known.contains($0) }
+        for ip in known + found {
+            if let s = Session.connectVerified(ip, known: known) {
+                if found.contains(ip) { DispatchQueue.main.async { self.app?.addresses = [ip] + (self.app?.addresses ?? []) } }
+                return s
             }
-            _ = adb(["disconnect", "\(ip):5555"])
         }
         return nil
     }
@@ -188,7 +189,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if tickCount % (onBattery ? 4 : 2) == 0 { checkMedia(s) }
         let wireless = s.contains(":")
         DispatchQueue.main.async { self.ensureLink(s, wireless: wireless) }
-        if tickCount % (onBattery ? 20 : 10) == 1 { checkBattery(s) }
+        if tickCount % (onBattery ? 20 : 10) == 1 { checkBattery(s); checkPath(s) }
     }
 
     // MARK: battery
@@ -604,6 +605,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             if self.link === l { self.link = nil; clog("link ended") }
         }
         queue.async {
+            // A link left behind by an earlier run of the app (we only ever keep one).
+            _ = self.adb(["-s", s, "shell", "pkill -f 'scrcpy.Server .*video=false audio=false power_on=false'"])
             do {
                 try l.start()
                 DispatchQueue.main.async { self.link = l; self.linkStarting = false; clog("link up: \(s)") }
@@ -884,7 +887,57 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var connectionText: String {
         guard let s = serial else { return requireBluetooth && !nearby ? btStatus : "Not connected" }
         if !s.contains(":") { return "USB" }
-        return s.hasPrefix("100.") ? "Tailscale" : "Wi-Fi"
+        switch path {
+        case "same": return "Same Wi-Fi"
+        case "mobile": return "Mobile data · may lag"
+        case "other": return "Other Wi-Fi · may lag"
+        default: return s.hasPrefix("100.") ? "Tailscale" : "Wi-Fi"
+        }
+    }
+
+    // Where the phone is relative to this Mac. Like iPhone Mirroring, it's only lag-free when the phone is
+    // close by: same Wi-Fi (or the cable). Over mobile data or another network every frame crosses the internet.
+    private var path = ""
+    private func checkPath(_ s: String) {
+        guard s.contains(":") else { path = ""; return }
+        let phone = adb(["-s", s, "shell", "ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}'"])   // e.g. 192.0.2.42/24
+        let mac = Companion.macSubnet()
+        var p = "mobile", lan: String?
+        if let slash = phone.firstIndex(of: "/"), let bits = Int(phone[phone.index(after: slash)...]) {
+            let ip = String(phone[..<slash])
+            p = "other"
+            if let mac, let a = Companion.ipv4(ip), Companion.mask(bits) & a == mac.mask & mac.addr, bits > 0 { p = "same"; lan = ip }
+        }
+        if p != path { clog("phone network: \(p)") }
+        let changed = p != path
+        path = p
+        DispatchQueue.main.async {
+            if let lan, let app = self.app { app.addresses = [lan] + app.addresses }   // reconnect directly over the LAN
+            if changed { self.updateStatusIcon() }
+        }
+    }
+
+    static func ipv4(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".").compactMap { UInt32($0) }
+        guard parts.count == 4, parts.allSatisfy({ $0 < 256 }) else { return nil }
+        return parts.reduce(0) { $0 << 8 | $1 }
+    }
+    static func mask(_ bits: Int) -> UInt32 { bits <= 0 ? 0 : bits >= 32 ? .max : ~UInt32(0) << UInt32(32 - bits) }
+
+    // The Mac's own Wi-Fi/Ethernet address and netmask (first active non-VPN interface).
+    static func macSubnet() -> (addr: UInt32, mask: UInt32)? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let name = String(cString: p.pointee.ifa_name)
+            guard name.hasPrefix("en"), let a = p.pointee.ifa_addr, a.pointee.sa_family == UInt8(AF_INET),
+                  let m = p.pointee.ifa_netmask else { continue }
+            let addr = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            let mask = m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            return (addr, mask)
+        }
+        return nil
     }
 
     private func item(_ title: String, _ symbol: String, _ sel: Selector, enabled: Bool = true, key: String = "") -> NSMenuItem {
