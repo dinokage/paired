@@ -221,6 +221,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 }
             }
             DispatchQueue.main.async { self.updateStatusIcon() }
+            if before == nil, let s = serial { maybeOpenOnConnect(s) }
         }
         guard let s = serial else {
             DispatchQueue.main.async { self.battery = ""; self.batteryLevel = nil; self.updateStatusIcon() }
@@ -667,6 +668,38 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
+
+    // MARK: open when the phone connects (like iPhone Mirroring)
+    var openOnConnect: Bool {
+        get { UserDefaults.standard.object(forKey: "openOnConnect") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "openOnConnect") }
+    }
+    var unlockOnOpen: Bool {
+        get { UserDefaults.standard.object(forKey: "unlockOnOpen") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "unlockOnOpen") }
+    }
+    @objc func toggleOpenOnConnect() { openOnConnect.toggle() }
+    @objc func toggleUnlockOnOpen() { unlockOnOpen.toggle() }
+
+    // The phone just connected: open its window, once per connection, only if you're at the Mac and not using
+    // the phone itself (like iPhone Mirroring, which needs the iPhone locked).
+    private func maybeOpenOnConnect(_ s: String) {
+        guard openOnConnect, nearby else { return }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        guard idle < 120 else { clog("phone connected: not opening (you're away from the Mac)"); return }
+        let screenLocked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+        guard !screenLocked else { return }
+        let state = adb(["-s", s, "shell", "dumpsys window policy | grep -E '^ *showing='; dumpsys power | grep -m1 mWakefulness="])
+        let phoneLocked = PhoneOutput.lockScreenShowing(state) ?? true
+        let phoneAwake = state.contains("mWakefulness=Awake")
+        guard phoneLocked || !phoneAwake else { clog("phone connected: not opening (you're using it)"); return }
+        DispatchQueue.main.async {
+            guard let app = self.app, app.mirror?.isVisible != true else { return }
+            clog("phone connected: opening its window")
+            app.openedOnConnect = true
+            app.openMirror()
+        }
+    }
     @objc func toggleNotifiers() { Notifiers.enabled.toggle() }
     @objc func installUpdate() { updater.install() }
     @objc func checkUpdates() { updater.check(userInitiated: true) }
@@ -1308,6 +1341,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
         if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
         settings.addItem(.separator())
+        settings.addItem(toggle("Open When Phone Connects", #selector(toggleOpenOnConnect), openOnConnect))
+        settings.addItem(toggle("Unlock with Touch ID When It Opens", #selector(toggleUnlockOnOpen), unlockOnOpen))
         settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
         settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))
         let si = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")

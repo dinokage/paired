@@ -1530,6 +1530,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.invalidateShadow()
     }
 
+    var openedOnConnect = false
+
     func reveal() {
         guard wantMirror, let s = session else { return }
         pictureRetries = 0
@@ -1555,6 +1557,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
         if s.screenOnWhileLocked { startScreenWatch(s) }
+        // Opened because the phone just connected: unlock it with Touch ID right away, like iPhone Mirroring.
+        if openedOnConnect {
+            openedOnConnect = false
+            if companion.unlockOnOpen && companion.unlockSaved { companion.unlockPhone() }
+        }
     }
 
     // Xiaomi phones: the home screen only reveals its icons if the phone's screen is on at the moment of unlocking.
