@@ -183,7 +183,7 @@ extension Companion {
             return (false, nil)
         }
         var keypad = prepare()
-        var preparedAt = Date()
+        var preparedAt = Date()   // the PIN screen was reported up at (about) this moment
         clog(String(format: "unlock: keypad %@ after %.1f s", keypad.up ? "ready" : "not ready", preparedAt.timeIntervalSince(started)))
         if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
         guard allowed else { clog("unlock: Touch ID cancelled"); return }
@@ -195,7 +195,7 @@ extension Companion {
         // The keypad may have closed while you took your time with Touch ID.
         if !keypad.up || Date().timeIntervalSince(preparedAt) > 8 {
             let t = Date()
-            keypad = prepare(); preparedAt = Date()
+            keypad = prepare(); preparedAt = Date()   // reset: the PIN screen just came up again
             clog(String(format: "unlock: keypad prepared again: %@ in %.1f s", keypad.up ? "ready" : "not ready", preparedAt.timeIntervalSince(t)))
         }
         // Never spend the one attempt unless a PIN or password entry is actually on screen.
@@ -228,6 +228,9 @@ extension Companion {
             }
             return "input -d 0 text \(PhoneOutput.shellQuote(String(c)))"
         }
+        // The PIN screen is reported up as soon as it starts sliding in; keys pressed before it settles are lost.
+        let settle = 0.7 - Date().timeIntervalSince(preparedAt)
+        if settle > 0 { usleep(useconds_t(settle * 1_000_000)) }
         let typedAt = Date()
         _ = shell(keys.joined(separator: "; "))
         clog(String(format: "unlock: PIN entered %.1f s after Touch ID (took %.1f s)", typedAt.timeIntervalSince(approved), Date().timeIntervalSince(typedAt)))
