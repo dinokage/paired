@@ -144,16 +144,41 @@ extension Companion {
             allowed = ok; done.signal()
         }
         let screen = PhoneOutput.screenSize(shell("wm size"))
+        let padKey = "keypad.\(phone).\(screen.map { "\(Int($0.w))x\(Int($0.h))" } ?? "?")"
+        func learnPad() -> (known: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {   // slow (~1-5 s): once per phone
+            let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
+            guard PhoneOutput.passcodeScreenUp(xml) else { return (false, nil) }
+            let pad = PhoneOutput.customKeypad(xml)
+            UserDefaults.standard.set(PhoneOutput.encodeKeypad(pad), forKey: padKey)
+            return (true, pad)
+        }
         func prepare() -> (up: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {
-            showKeypad()
-            for _ in 0 ..< 6 {
-                if let screen {   // some phones (ColorOS while mirroring) keep the PIN pad behind the lock screen
-                    let x = Int(screen.w / 2)
+            guard let screen else { return (false, nil) }
+            let x = Int(screen.w / 2)
+            // Fast path, one round trip: wake, open the PIN screen, swipe up (ColorOS keeps it behind the lock screen
+            // while mirroring), and wait on the phone for SystemUI to report it up.
+            let out = shell("""
+                input keyevent 224; wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 120
+                for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                  s=$(dumpsys activity service com.android.systemui/.SystemUIService LockIconViewController 2>/dev/null | grep -m1 mIsBouncerShowing)
+                  case "$s" in *true*) echo PAIRED_UP; break;; "") echo PAIRED_NOSIGNAL; break;; esac
+                  sleep 0.15
+                done
+                """)
+            if out.contains("PAIRED_UP") {
+                let known = PhoneOutput.decodeKeypad(UserDefaults.standard.string(forKey: padKey) ?? "")
+                if known.known { return (true, known.pad) }
+                let learned = learnPad()
+                return (learned.known, learned.pad)
+            }
+            if out.contains("PAIRED_NOSIGNAL") {
+                // Phones that don't report it: look at the screen instead (slower).
+                for _ in 0 ..< 5 {
+                    let learned = learnPad()
+                    if learned.known { return (true, learned.pad) }
                     _ = shell("input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 150")
+                    usleep(350_000)
                 }
-                usleep(350_000)
-                let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
-                if PhoneOutput.passcodeScreenUp(xml) { return (true, PhoneOutput.customKeypad(xml)) }
             }
             return (false, nil)
         }
@@ -172,8 +197,9 @@ extension Companion {
         guard keypad.up else { clog("unlock: the PIN pad didn't appear, nothing typed (saved PIN kept)"); return }
         // Only type into the lock screen, never into an app that is showing (one round trip).
         func atLockScreen() -> Bool {
-            let out = shell("dumpsys window policy | grep -E '^ *showing='; dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='")
-            return PhoneOutput.lockScreenShowing(out) == true && PhoneOutput.lockScreenHasFocus(out) && current()
+            let out = shell("dumpsys window policy | grep -E '^ *showing='; dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='; dumpsys activity service com.android.systemui/.SystemUIService LockIconViewController 2>/dev/null | grep -m1 mIsBouncerShowing")
+            return PhoneOutput.lockScreenShowing(out) == true && PhoneOutput.lockScreenHasFocus(out)
+                && PhoneOutput.bouncerShowing(out) != false && current()   // nil: phone doesn't report it, rely on the rest
         }
         guard atLockScreen() else { clog("unlock: lock screen doesn't have focus, nothing typed"); return }
         // One attempt only: repeating a wrong PIN can lock the phone out or wipe it. From the first key on, the PIN

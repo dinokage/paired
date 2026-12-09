@@ -106,5 +106,13 @@ check(PhoneOutput.shellQuote("a") == "'a'", "quote a letter")
 check(PhoneOutput.shellQuote("$x") == "'$x'", "quote a dollar sign")
 check(PhoneOutput.shellQuote("'") == "''\\'''", "quote a single quote")
 
+check(PhoneOutput.bouncerShowing("     mIsBouncerShowing: true") == true, "PIN screen up (SystemUI)")
+check(PhoneOutput.bouncerShowing("     mIsBouncerShowing: false") == false, "PIN screen not up (SystemUI)")
+check(PhoneOutput.bouncerShowing("Lock Icon View Parameters:") == nil, "phone doesn't report it")
+check(PhoneOutput.encodeKeypad((168, 1029, 744, 978)) == "168,1029,744,978", "remember a custom keypad")
+check(PhoneOutput.decodeKeypad("168,1029,744,978").pad! == (168, 1029, 744, 978), "read back a custom keypad")
+check(PhoneOutput.decodeKeypad("standard").known && PhoneOutput.decodeKeypad("standard").pad == nil, "standard keypad")
+check(!PhoneOutput.decodeKeypad("junk").known, "nothing remembered")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

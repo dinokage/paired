@@ -108,6 +108,25 @@ enum PhoneOutput {
         return ["/pinEntry\"", "/passwordEntry\"", "/key1\""].contains { xml.contains($0) }
     }
 
+    // SystemUI's `LockIconViewController` dump: "mIsBouncerShowing: true" while the PIN / password entry is up
+    // (Android 12+). A fast, direct check; nil: this phone doesn't report it.
+    static func bouncerShowing(_ dump: String) -> Bool? {
+        guard let line = dump.split(separator: "\n").first(where: { $0.contains("mIsBouncerShowing") }) else { return nil }
+        return line.contains("true")
+    }
+
+    // A remembered keypad: "x,y,w,h" for a custom one, "standard" for one that takes typed keys.
+    static func encodeKeypad(_ pad: (x: Double, y: Double, w: Double, h: Double)?) -> String {
+        guard let p = pad else { return "standard" }
+        return [p.x, p.y, p.w, p.h].map { String(Int($0)) }.joined(separator: ",")
+    }
+    static func decodeKeypad(_ s: String) -> (known: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {
+        if s == "standard" { return (true, nil) }
+        let n = s.split(separator: ",").compactMap { Double($0) }
+        guard n.count == 4, n[2] > 0, n[3] > 0 else { return (false, nil) }
+        return (true, (n[0], n[1], n[2], n[3]))
+    }
+
     // Centre of a digit on a phone keypad: 1 2 3 / 4 5 6 / 7 8 9 / _ 0 _.
     static func keypadCenter(_ digit: Int, in pad: (x: Double, y: Double, w: Double, h: Double)) -> (x: Double, y: Double)? {
         guard (0 ... 9).contains(digit) else { return nil }
