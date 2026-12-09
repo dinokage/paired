@@ -23,6 +23,8 @@ final class Model: ObservableObject {
     @Published var shown = false
     @Published var toolbar = false
     @Published var controlBlocked = false
+    @Published var paused = false          // mirroring stepped aside because you picked up the phone
+    var resume: () -> Void = {}
 }
 
 // Over the mirror while the phone refuses input, so ignored clicks aren't a mystery.
@@ -63,6 +65,9 @@ struct Splash: View {
                 Text(model.name).font(.system(size: 20, weight: .semibold))
                 Text(model.status).font(.system(size: 13)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                if model.paused {
+                    Button("Continue Here") { model.resume() }.controlSize(.large).padding(.top, 8)
+                }
             }
         }
         .frame(width: 300, height: 380)
@@ -1196,7 +1201,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var clipTimer: Timer?
     var useWatcher: Process?
     var watcherSerial: String?
-    var inUseWait = false
+    var inUseWait = false { didSet { model.paused = inUseWait } }
+    var lockWait = 0                  // which wait-for-lock loop is current
+    var askUnlock = false             // you opened the phone yourself: offer Touch ID once the picture is up
+    var connectStarted: Date?
     var keepAwake: DispatchSourceTimer?
     var unlockWatch: DispatchSourceTimer?
     var lastClipCount = NSPasteboard.general.changeCount
@@ -1257,6 +1265,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         companion.app = self
         companion.start()
+        model.resume = { [weak self] in self?.openMirror() }
+        HotKey.register { [weak self] in self?.toggleMirror() }
         startClipboardSync()
         if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
             // First run: welcome and setup first, then the phone.
@@ -1268,8 +1278,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             splash.orderOut(nil)
             NSApp.setActivationPolicy(.accessory)
         } else {
+            askUnlock = true
+            connectStarted = Date()
             poll()
         }
+    }
+
+    func toggleMirror() {
+        clog("shortcut pressed")
+        if NSApp.isActive && (mirror?.isVisible == true || splash.isVisible) { closeMirror() } else { openMirror() }
     }
 
     let onboarding = OnboardingWindow()
@@ -1288,6 +1305,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let package { pendingApp = package }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if inUseWait {   // paused because the phone was picked up, and you asked for it here
+            clog("continuing here at your request")
+            inUseWait = false
+            askUnlock = true
+            connectStarted = Date()
+            model.status = "Connecting…"
+            splash.makeKeyAndOrderFront(nil)
+            poll()
+            return
+        }
+        if session == nil { askUnlock = true; connectStarted = connectStarted ?? Date() }
         if !wantMirror || session == nil {
             let connecting = wantMirror && session == nil && splash.isVisible
             wantMirror = true
@@ -1300,6 +1328,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         mirror?.makeKeyAndOrderFront(nil)
+        companion.autoUnlock()
         if let p = pendingApp { pendingApp = nil; session?.startApp(p) }
     }
 
@@ -1313,6 +1342,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wantMirror = false
         pictureRetries = 0
         inUseWait = false
+        askUnlock = false
+        connectStarted = nil
         stopUseWatcher()
         if let s = session {
             s.onEnd = nil
@@ -1545,6 +1576,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
         if s.screenOnWhileLocked { startScreenWatch(s) }
+        if let t = connectStarted { clog(String(format: "mirror ready in %.1f s", Date().timeIntervalSince(t))); connectStarted = nil }
+        if askUnlock { askUnlock = false; companion.autoUnlock() }
     }
 
     // Xiaomi phones: the home screen only reveals its icons if the phone's screen is on at the moment of unlocking.
@@ -1641,6 +1674,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let s = session, !inUseWait else { return }
         stopUseWatcher()
         inUseWait = true
+        askUnlock = false   // resuming by itself must not pop up Touch ID
+        lockWait += 1
         clog("phone picked up: pausing mirroring")
         s.onEnd = nil
         s.displayPower(true)                     // light the phone's own screen
@@ -1653,23 +1688,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.status = "\(model.name) is in use.\nLock your phone to continue here."
         splash.alphaValue = 1
         splash.makeKeyAndOrderFront(nil)
-        waitForLock(s.serial)
+        waitForLock(s.serial, lockWait)
     }
 
     // Resume once the phone is locked again (screen off).
-    func waitForLock(_ serial: String) {
+    func waitForLock(_ serial: String, _ wait: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard wait == self.lockWait else { return }
             guard self.inUseWait, self.wantMirror else { self.inUseWait = false; return }
             DispatchQueue.global().async {
                 let w = Session.adb(["-s", serial, "shell", "dumpsys power | grep -m1 mWakefulness="])
                 DispatchQueue.main.async {
+                    guard wait == self.lockWait, self.inUseWait else { return }   // you continued or closed meanwhile
                     if w.contains("Asleep") || w.contains("Dozing") {
                         self.inUseWait = false
                         clog("phone locked: resuming mirroring")
                         self.model.status = "Connecting…"
                         self.poll()
                     } else {
-                        self.waitForLock(serial)
+                        self.waitForLock(serial, wait)
                     }
                 }
             }

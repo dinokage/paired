@@ -44,6 +44,19 @@ enum UnlockStore {
 }
 
 extension Companion {
+    var autoAskUnlock: Bool {
+        get { UserDefaults.standard.object(forKey: "autoAskUnlock") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoAskUnlock") }
+    }
+    @objc func toggleAutoAskUnlock() { autoAskUnlock.toggle() }
+
+    // You opened the phone yourself: if it's locked and a PIN is saved, ask for Touch ID without waiting for ⌘U.
+    func autoUnlock() {
+        guard autoAskUnlock, unlockSaved, !unlocking else { return }
+        unlocking = true
+        waitForMirror(tries: 40)
+    }
+
     var unlockID: String? { UserDefaults.standard.string(forKey: "phoneSerial") }
     var unlockSaved: Bool { unlockID.map(UnlockStore.has) ?? false }
 

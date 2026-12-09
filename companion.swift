@@ -1285,7 +1285,10 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
         settings.addItem(.separator())
         settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
-        if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
+        if unlockSaved {
+            settings.addItem(toggle("Ask for Touch ID When Opening", #selector(toggleAutoAskUnlock), autoAskUnlock))
+            settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock)))
+        }
         settings.addItem(.separator())
         settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
         settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))
