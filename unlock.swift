@@ -173,8 +173,12 @@ extension Companion {
             if out.contains("PAIRED_UP") {
                 let known = PhoneOutput.decodeKeypad(UserDefaults.standard.string(forKey: padKey) ?? "")
                 if known.known, UserDefaults.standard.object(forKey: padKey + ".len") != nil { return (true, known.pad) }
+                // First time, or the PIN length isn't known yet: look at the screen. If that look fails (it can while
+                // mirroring), the keypad position learned before still holds.
                 let learned = learnPad()
-                return (learned.known, learned.pad)
+                if learned.known { return (true, learned.pad) }
+                if known.known { return (true, known.pad) }
+                return (false, nil)
             }
             if out.contains("PAIRED_NOSIGNAL") {
                 // Phones that don't report it: look at the screen instead (slower).
