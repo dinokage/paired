@@ -349,6 +349,7 @@ final class Session {
     let video = Video()
     var audio: Audio?
     private var videoConn: Conn?, audioConn: Conn?, controlConn: Conn?
+    var phoneLocked: Bool?   // the phone's lock screen is showing (checked every second while the window is open)
     private(set) var lateSound: Session?   // Android 11: sound started separately, once the phone is unlocked
     private var server: Process?
     private let port = UInt16.random(in: 27200 ... 27999)
@@ -1010,7 +1011,9 @@ final class Session {
 
 final class ScreenView: NSView {
     var session: Session?
+    var onSwipeUpWhileLocked: (() -> Void)?   // swiping up on the phone's lock screen: unlock with Touch ID
     private var down = false
+    private var downAt = CGPoint.zero
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1056,9 +1059,15 @@ final class ScreenView: NSView {
         return CGPoint(x: x, y: y)
     }
 
-    override func mouseDown(with e: NSEvent) { down = true; session?.touch(0, at: phonePoint(e)) }
+    override func mouseDown(with e: NSEvent) { down = true; downAt = phonePoint(e); session?.touch(0, at: downAt) }
     override func mouseDragged(with e: NSEvent) { if down { session?.touch(2, at: phonePoint(e)) } }
-    override func mouseUp(with e: NSEvent) { if down { down = false; session?.touch(1, at: phonePoint(e)) } }
+    override func mouseUp(with e: NSEvent) {
+        guard down else { return }
+        down = false
+        let p = phonePoint(e)
+        session?.touch(1, at: p)
+        if session?.phoneLocked == true, downAt.y - p.y > (session?.size.height ?? 0) * 0.12 { onSwipeUpWhileLocked?() }
+    }
     override func rightMouseDown(with e: NSEvent) { session?.key(4) }   // back
 
     // Trackpad: two-finger scroll is sent as a real finger swipe, so content follows your
@@ -1516,6 +1525,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
         root.onHover = { [weak self] on in self?.model.toolbar = on }
         sv.onDrop = { [weak self] urls in self?.companion.send(urls) }
+        sv.onSwipeUpWhileLocked = { [weak self] in self?.companion.unlockPhone() }
         w.contentView = root
         mirror = w
         screen = sv
@@ -1579,7 +1589,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         t.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(100))
         t.setEventHandler { [weak self] in
             let policy = Session.adb(["-s", s.serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
-            guard let on = screen.update(locked: PhoneOutput.lockScreenShowing(policy)) else { return }
+            let locked = PhoneOutput.lockScreenShowing(policy)
+            DispatchQueue.main.async { s.phoneLocked = locked }
+            guard let on = screen.update(locked: locked) else { return }
             DispatchQueue.main.async {
                 guard let self, self.session === s else { return }
                 clog(on ? "phone locked: leaving its screen on until it is unlocked" : "phone unlocked: darkening its screen")

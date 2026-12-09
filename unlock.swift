@@ -93,6 +93,7 @@ extension Companion {
 
     @objc func unlockPhone() {
         guard !unlocking, let serial = app?.session?.serial ?? serial else { return }
+        guard callState == 0 else { clog("unlock: not during a call"); return }   // a swipe on the call screen answers it
         unlocking = true
         unlockCancelled = false
         let mirror = app?.session   // if the mirror is open, it must stay the same one (you haven't picked the phone up)
@@ -108,7 +109,11 @@ extension Companion {
         func shell(_ c: String) -> String { Session.adb(["-s", serial, "shell", c], timeout: 8) }
         func locked() -> Bool? { PhoneOutput.lockScreenShowing(shell("dumpsys window policy | grep -E '^ *showing='")) }
         func current() -> Bool { guard let mirror else { return true }; return DispatchQueue.main.sync { app?.session === mirror } }
-        func showKeypad() { _ = shell("input keyevent 224; wm dismiss-keyguard") }
+        func showKeypad() {   // wake, open the PIN screen, and swipe it into view (ColorOS keeps it behind while mirroring)
+            let size = PhoneOutput.screenSize(shell("wm size"))
+            let x = Int((size?.w ?? 1080) / 2), h = size?.h ?? 2400
+            _ = shell("input keyevent 224; wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(h * 0.85)) \(x) \(Int(h * 0.35)) 120")
+        }
 
         // One round trip for the checks: lock screen, unlocked since restart, pairing secret.
         let parts = shell("dumpsys window policy | grep -E '^ *showing='; echo @@; dumpsys user | grep 'State:'; echo @@; cat \(Session.tokenPath) 2>/dev/null")
@@ -128,9 +133,7 @@ extension Companion {
         let done = DispatchSemaphore(value: 0)
         var allowed = false
         let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
-        // If you unlocked this Mac with Touch ID in the last 5 minutes, macOS accepts that again without asking:
-        // the phone then unlocks with no prompt at all. Otherwise Touch ID (or the Mac password) asks once.
-        context.touchIDAuthenticationAllowableReuseDuration = LATouchIDAuthenticationMaximumAllowableReuseDuration
+        // Always asks: your fingerprint (or Mac password) every time, never an earlier Touch ID reused.
         let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
             ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
         context.localizedFallbackTitle = "Use Password"
@@ -151,6 +154,7 @@ extension Companion {
             guard PhoneOutput.passcodeScreenUp(xml) else { return (false, nil) }
             let pad = PhoneOutput.customKeypad(xml)
             UserDefaults.standard.set(PhoneOutput.encodeKeypad(pad), forKey: padKey)
+            UserDefaults.standard.set(PhoneOutput.pinLength(xml), forKey: padKey + ".len")   // 0: any length
             return (true, pad)
         }
         func prepare() -> (up: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {
@@ -168,7 +172,7 @@ extension Companion {
                 """)
             if out.contains("PAIRED_UP") {
                 let known = PhoneOutput.decodeKeypad(UserDefaults.standard.string(forKey: padKey) ?? "")
-                if known.known { return (true, known.pad) }
+                if known.known, UserDefaults.standard.object(forKey: padKey + ".len") != nil { return (true, known.pad) }
                 let learned = learnPad()
                 return (learned.known, learned.pad)
             }
@@ -207,6 +211,15 @@ extension Companion {
             return PhoneOutput.lockScreenShowing(out) == true && PhoneOutput.lockScreenHasFocus(out)
                 && PhoneOutput.bouncerShowing(out) != false && current()   // nil: phone doesn't report it, rely on the rest
         }
+        let wanted = UserDefaults.standard.integer(forKey: padKey + ".len")
+        if wanted > 0, keypad.pad != nil, pin.count != wanted {
+            clog("unlock: the saved PIN's length doesn't match this phone's \(wanted)-digit PIN pad, nothing typed")
+            UnlockStore.delete(phone)
+            DispatchQueue.main.async {
+                self.unlockNotice("Saved PIN doesn't fit", "Your phone asks for a \(wanted)-digit PIN. Set up Touch ID Unlock again with that PIN.")
+            }
+            return
+        }
         guard atLockScreen() else { clog("unlock: lock screen doesn't have focus, nothing typed"); return }
         guard !DispatchQueue.main.sync(execute: { unlockCancelled }) else { clog("unlock: cancelled (phone locked from the Mac)"); return }
         let failedBefore = PhoneOutput.failedAttempts(shell("dumpsys lock_settings | grep FailedAttempts"))
@@ -240,22 +253,37 @@ extension Companion {
             }
             return "input -d 0 text \(PhoneOutput.shellQuote(String(c)))"
         }
-        // The PIN screen is reported up as soon as it starts sliding in; keys pressed before it settles are lost.
-        let settle = 0.7 - Date().timeIntervalSince(preparedAt)
-        if settle > 0 { usleep(useconds_t(settle * 1_000_000)) }
-        let typedAt = Date()
-        _ = shell(keys.joined(separator: "; "))
-        clog(String(format: "unlock: PIN entered %.1f s after Touch ID (took %.1f s)", typedAt.timeIntervalSince(approved), Date().timeIntervalSince(typedAt)))
-        // Some phones submit on the last digit; the others need Return (sent once, only to the lock screen).
-        var sentReturn = false
-        for i in 0 ..< 15 {
-            usleep(200_000)
-            if locked() == false {
-                clog(String(format: "phone unlocked from the Mac, %.1f s after Touch ID", Date().timeIntervalSince(approved)))
-                return
+        func typeAndWait() -> Bool {
+            // The PIN screen is reported up as soon as it starts sliding in; keys pressed before it settles are lost.
+            let settle = 0.7 - Date().timeIntervalSince(preparedAt)
+            if settle > 0 { usleep(useconds_t(settle * 1_000_000)) }
+            let typedAt = Date()
+            _ = shell(keys.joined(separator: "; "))
+            clog(String(format: "unlock: PIN entered %.1f s after Touch ID (took %.1f s)", typedAt.timeIntervalSince(approved), Date().timeIntervalSince(typedAt)))
+            // Some phones submit on the last digit; the others need Return (sent once, only to the lock screen).
+            var sentReturn = false
+            for i in 0 ..< 15 {
+                usleep(200_000)
+                if locked() == false {
+                    clog(String(format: "phone unlocked from the Mac, %.1f s after Touch ID", Date().timeIntervalSince(approved)))
+                    return true
+                }
+                if i == 4 && !sentReturn, atLockScreen() { _ = shell("input -d 0 keyevent 66"); sentReturn = true }
             }
-            if i == 4 && !sentReturn, atLockScreen() { _ = shell("input -d 0 keyevent 66"); sentReturn = true }
+            return false
         }
+        if typeAndWait() { return }
+        // Still locked. If the phone counted no wrong attempt, some taps didn't land and nothing was submitted:
+        // nothing has been spent, so start over once on a fresh PIN pad (locking clears the half-typed digits).
+        let failedNow = PhoneOutput.failedAttempts(shell("dumpsys lock_settings | grep FailedAttempts"))
+        guard let before = failedBefore, let now = failedNow, now <= before,
+              !DispatchQueue.main.sync(execute: { unlockCancelled }) else { return }
+        clog("unlock: the phone didn't take the PIN (no attempt counted); trying once more on a fresh PIN pad")
+        _ = shell("input keyevent 223")
+        usleep(500_000)
+        keypad = prepare(); preparedAt = Date()
+        guard keypad.up, atLockScreen() else { return }
+        _ = typeAndWait()
     }
 
     // ⌘L: like pressing the phone's power button, screen off and locked.

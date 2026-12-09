@@ -38,7 +38,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var delivered: [String: [String]] = [:]
     private var notifierPkg: [String: String] = [:]   // Mac notification id -> phone app, for ones its notifier posted   // phone notification key -> Mac notification ids
     private var seeded = false
-    private var callState = 0
+    private(set) var callState = 0   // 0 idle, 1 ringing, 2 in a call
     private var callConnected = true
     private var inputChecked: String?   // phone known to accept taps and keys from this Mac
     private var toldInputBlocked = false

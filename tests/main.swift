@@ -131,5 +131,8 @@ check(PhoneOutput.failedAttempts("  FailedAttempts: {10=1, 0=3}") == 3, "owner's
 check(PhoneOutput.failedAttempts("  FailedAttempts: {10=1}") == 0, "only another user's attempts")
 check(PhoneOutput.failedAttempts("") == nil, "phone doesn't report attempts")
 
+check(PhoneOutput.pinLength("resource-id=\"com.android.systemui:id/oplusos_kgd_security_pin_six_view\"") == 6, "ColorOS 6-digit PIN pad")
+check(PhoneOutput.pinLength("resource-id=\"com.android.systemui:id/pinEntry\"") == 0, "PIN pad of any length")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

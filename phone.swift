@@ -152,6 +152,13 @@ enum PhoneOutput {
         return 0
     }
 
+    // How many digits the PIN pad on screen takes, when it says (ColorOS: "..._pin_six_view"); 0 = any length.
+    static func pinLength(_ xml: String) -> Int {
+        if xml.contains("pin_six_view") { return 6 }
+        if xml.contains("pin_four_view") { return 4 }
+        return 0
+    }
+
     // Centre of a digit on a phone keypad: 1 2 3 / 4 5 6 / 7 8 9 / _ 0 _.
     static func keypadCenter(_ digit: Int, in pad: (x: Double, y: Double, w: Double, h: Double)) -> (x: Double, y: Double)? {
         guard (0 ... 9).contains(digit) else { return nil }
