@@ -127,7 +127,20 @@ extension Companion {
         let done = DispatchSemaphore(value: 0)
         var allowed = false
         let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
-        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone") { ok, _ in
+        // If you unlocked this Mac with Touch ID in the last 5 minutes, macOS accepts that again without asking:
+        // the phone then unlocks with no prompt at all. Otherwise Touch ID (or the Mac password) asks once.
+        context.touchIDAuthenticationAllowableReuseDuration = LATouchIDAuthenticationMaximumAllowableReuseDuration
+        let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+            ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
+        context.localizedFallbackTitle = "Use Password"
+        context.evaluatePolicy(policy, localizedReason: "unlock your phone") { ok, err in
+            if !ok, policy == .deviceOwnerAuthenticationWithBiometrics, (err as? LAError)?.code == .userFallback {
+                // "Use Password": ask with the Mac password instead.
+                context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone") { ok2, _ in
+                    allowed = ok2; done.signal()
+                }
+                return
+            }
             allowed = ok; done.signal()
         }
         let screen = PhoneOutput.screenSize(shell("wm size"))
