@@ -39,6 +39,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var notifierPkg: [String: String] = [:]   // Mac notification id -> phone app, for ones its notifier posted   // phone notification key -> Mac notification ids
     private var seeded = false
     private var callState = 0
+    private var callConnected = true
     private var inputChecked: String?   // phone known to accept taps and keys from this Mac
     private var toldInputBlocked = false
     private var battery = ""
@@ -354,10 +355,20 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private func checkCall(_ s: String) {
-        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber='"])
+        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber=|mPreciseCallState='"])
         let (state, incoming) = PhoneOutput.call(out)
         let previous = callState
         callState = state
+        // An outgoing call is "in a call" from the moment you dial; show "Calling…" until it's answered.
+        let connected = state == 2 ? (PhoneOutput.callConnected(out) ?? true) : true
+        let wasConnected = callConnected
+        callConnected = connected
+        if state == 2, previous == 2, connected != wasConnected {
+            let name = callName
+            DispatchQueue.main.async { if connected { self.callPanel.inCall(name: name) } }
+            if connected { clog("call answered") }
+            return
+        }
         guard state != previous else { return }
         clog("call state \(previous) -> \(state)")
         let blocked = zen == 2 || zen == 3
@@ -391,9 +402,12 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 callName = contact.name ?? (number.isEmpty ? "Phone Call" : Companion.formatNumber(number))
                 callDetail = Companion.callDetail(number: number, kind: contact.kind, known: contact.name != nil)
             }
-            let name = callName
+            let name = callName, detail = callDetail
+            let phone = DispatchQueue.main.sync { app?.model.name ?? "" }
             DispatchQueue.main.async {
-                if !blocked { self.callPanel.inCall(name: name) }
+                guard !blocked else { return }
+                if connected { self.callPanel.inCall(name: name) }
+                else { self.callPanel.calling(name: name, detail: detail, device: phone) }   // ringing at the other end
             }
         } else {   // call over
             let missed = previous == 1 && !declinedHere   // declining on the Mac isn't a missed call
@@ -405,7 +419,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 self.stopCallAudio()
             }
             if missed && !blocked {
-                post(id: UUID().uuidString, title: "Missed call", subtitle: name, body: "", category: "app", package: nil, sound: false)
+                // From the phone's own Phone app (its icon and name), like the other notifications.
+                let dialer = adb(["-s", s, "shell", "cmd role get-role-holders android.app.role.DIALER"])
+                    .split(separator: "\n").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+                if !dialer.isEmpty, dialer.range(of: "^[A-Za-z0-9_.]+$", options: .regularExpression) != nil {
+                    AppIcons.fetch([dialer], serial: s)
+                    showNotification(id: UUID().uuidString, pkg: dialer, name: "Phone", title: name, body: "Missed call", sound: false)
+                } else {
+                    post(id: UUID().uuidString, title: "Missed call", subtitle: name, body: "", category: "app", package: nil, sound: false)
+                }
             }
         }
     }

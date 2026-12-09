@@ -34,6 +34,19 @@ enum PhoneOutput {
         return sims.first { $0.state == 1 } ?? sims.first { $0.state == 2 } ?? (0, "")
     }
 
+    // `mPreciseCallState` (one per SIM): has the call been answered? Foreground call state 1 = active,
+    // 3 = dialling, 4 = ringing at the other end. nil: can't tell (older phones), treat as answered.
+    static func callConnected(_ registry: String) -> Bool? {
+        var dialling = false
+        for line in registry.split(separator: "\n") where line.contains("mPreciseCallState=") {
+            guard let r = line.range(of: "Foreground call state: ") else { continue }
+            let v = Int(line[r.upperBound...].prefix { $0.isNumber || $0 == "-" }) ?? -1
+            if v == 1 { return true }
+            if v == 3 || v == 4 { dialling = true }
+        }
+        return dialling ? false : nil
+    }
+
     // Ongoing, foreground-service and group-summary notifications (downloads, VPN status, "app is running") aren't
     // news. Android 11 and 12 print the flags as a number (flags=0x62), newer versions by name.
     static func isBackgroundNotification(_ record: String) -> Bool {

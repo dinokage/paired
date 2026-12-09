@@ -10,6 +10,7 @@ final class CallModel: ObservableObject {
     @Published var photo: NSImage?
     @Published var device = ""          // the phone's name, shown in the header like "Phone · Asha's phone"
     @Published var active = false
+    @Published var outgoing = false     // you're calling: "Calling…" until they answer
     @Published var started = Date()
     @Published var shown = false
 }
@@ -92,7 +93,7 @@ struct CallView: View {
                 info
             }
             HStack(spacing: 8) {
-                if model.active {
+                if model.active || model.outgoing {
                     pill("phone.down.fill", "End", Self.red, decline)
                 } else {
                     pill("phone.down.fill", "Decline", Self.red, decline)
@@ -225,6 +226,7 @@ final class CallPanel {
         model.photo = photo
         model.device = device
         model.active = false
+        model.outgoing = false
         place(p)
         p.orderFrontRegardless()
         DispatchQueue.main.async { self.model.shown = true }
@@ -241,11 +243,25 @@ final class CallPanel {
 
     func update(photo: NSImage?) { if let photo { model.photo = photo } }
 
+    // An outgoing call that hasn't been answered yet: "Calling…", End, no timer, no ringtone.
+    func calling(name: String, detail: String, device: String) {
+        stopRing()
+        if panel == nil { panel = build() }
+        guard let p = panel else { return }
+        model.name = name
+        model.detail = "Calling…"
+        model.device = device
+        model.active = false
+        model.outgoing = true
+        if !p.isVisible { place(p); p.orderFrontRegardless(); DispatchQueue.main.async { self.model.shown = true } }
+    }
+
     func inCall(name: String, detail: String? = nil, photo: NSImage? = nil) {
         stopRing()
         if panel == nil { panel = build() }
         guard let p = panel else { return }
         if !model.active { model.started = Date() }
+        model.outgoing = false
         if !name.isEmpty { model.name = name }
         if let detail { model.detail = detail }
         if let photo { model.photo = photo }
@@ -260,6 +276,7 @@ final class CallPanel {
             guard let self, !self.model.shown else { return }
             self.panel?.orderOut(nil)
             self.model.active = false
+            self.model.outgoing = false
             self.model.photo = nil
         }
     }

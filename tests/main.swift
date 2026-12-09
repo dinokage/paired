@@ -114,5 +114,16 @@ check(PhoneOutput.decodeKeypad("168,1029,744,978").pad! == (168, 1029, 744, 978)
 check(PhoneOutput.decodeKeypad("standard").known && PhoneOutput.decodeKeypad("standard").pad == nil, "standard keypad")
 check(!PhoneOutput.decodeKeypad("junk").known, "nothing remembered")
 
+func precise(_ fg: Int, _ fg2: Int = -1) -> String {
+    "    mPreciseCallState=Ringing call state: 0, Foreground call state: \(fg), Background call state: 0, Disconnect cause: -1\n" +
+    "    mPreciseCallState=Ringing call state: -1, Foreground call state: \(fg2), Background call state: -1, Disconnect cause: -1"
+}
+check(PhoneOutput.callConnected(precise(3)) == false, "outgoing call dialling: not answered yet")
+check(PhoneOutput.callConnected(precise(4)) == false, "outgoing call ringing at the other end: not answered yet")
+check(PhoneOutput.callConnected(precise(1)) == true, "call answered")
+check(PhoneOutput.callConnected(precise(-1, 1)) == true, "answered on the second SIM")
+check(PhoneOutput.callConnected(precise(0)) == nil, "no call")
+check(PhoneOutput.callConnected("    mCallState=2") == nil, "phone without precise state")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)
