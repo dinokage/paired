@@ -2,6 +2,7 @@
 // mirror window is closed: phone notifications and calls on the Mac, battery, photos,
 // sending files, Find My, open at login. Everything goes over adb (USB or Tailscale).
 import AppKit
+import LocalAuthentication
 import SwiftUI
 import UserNotifications
 import IOBluetooth
@@ -48,6 +49,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private(set) var serial: String?
     var unlocking = false
     var unlockCancelled = false
+    var unlockPrompt: LAContext?   // the Touch ID prompt of the unlock in progress, so locking can close it
     var link: Session?                 // background control link: clipboard + opening apps, no video
     private var linkStarting = false
     private let callAudioQueue = DispatchQueue(label: "callaudio", qos: .userInteractive)

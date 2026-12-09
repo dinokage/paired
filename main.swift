@@ -1080,8 +1080,18 @@ final class ScreenView: NSView {
 
     private var scale: CGFloat { (session?.size.height ?? bounds.height) / max(bounds.height, 1) }
 
+    private var lockedSwipe: CGFloat = 0
     override func scrollWheel(with e: NSEvent) {
         guard let s = session else { return }
+        // Two-finger swipe up on the locked phone (trackpad): unlock with Touch ID, once per swipe.
+        if s.phoneLocked == true, e.hasPreciseScrollingDeltas {
+            if e.phase == .began { lockedSwipe = 0 }
+            if lockedSwipe >= 0 {
+                lockedSwipe -= abs(e.scrollingDeltaY)   // any clear vertical swipe; the lock screen has nothing to scroll
+                if lockedSwipe < -60 { lockedSwipe = 1; onSwipeUpWhileLocked?() }
+            }
+            return
+        }
         if !e.hasPreciseScrollingDeltas {
             // Android: positive vscroll = content moves down; positive hscroll = content moves left
             s.scroll(at: phonePoint(e), dx: -e.scrollingDeltaX, dy: e.scrollingDeltaY)
@@ -1572,7 +1582,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
-        if s.screenOnWhileLocked { startScreenWatch(s) }
+        startScreenWatch(s)   // every phone: the window needs to know when it's locked (swipe up to unlock)
         // Opened because the phone just connected: unlock it with Touch ID right away, like iPhone Mirroring.
         if openedOnConnect {
             openedOnConnect = false
@@ -1591,6 +1601,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let policy = Session.adb(["-s", s.serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
             let locked = PhoneOutput.lockScreenShowing(policy)
             DispatchQueue.main.async { s.phoneLocked = locked }
+            guard s.screenOnWhileLocked else { return }   // Xiaomi only: keep its screen lit while locked
             guard let on = screen.update(locked: locked) else { return }
             DispatchQueue.main.async {
                 guard let self, self.session === s else { return }

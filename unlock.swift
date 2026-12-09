@@ -136,6 +136,9 @@ extension Companion {
         let done = DispatchSemaphore(value: 0)
         var allowed = false
         let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
+        DispatchQueue.main.sync { unlockPrompt = context }
+        defer { DispatchQueue.main.async { if self.unlockPrompt === context { self.unlockPrompt = nil } } }
+        var callHit = false
         // Always asks: your fingerprint (or Mac password) every time, never an earlier Touch ID reused.
         let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
             ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
@@ -187,7 +190,7 @@ extension Companion {
                   sleep 0.15
                 done
                 """)
-            if out.contains("PAIRED_CALL") { clog("unlock: a call is ringing or active, stopped"); return (false, nil) }
+            if out.contains("PAIRED_CALL") { clog("unlock: a call is ringing or active, stopped"); callHit = true; return (false, nil) }
             if out.contains("PAIRED_UP") {
                 // Always look: whether the number pad is actually on screen depends on the phone's mode (face scan or
                 // not). Typing at remembered positions on a screen without the pad was why sleeping phones failed.
@@ -206,6 +209,7 @@ extension Companion {
             return (false, nil)
         }
         var keypad = prepare()
+        if callHit { context.invalidate(); return }   // closes the Touch ID prompt too
         var preparedAt = Date()   // the PIN screen was reported up at (about) this moment
         clog(String(format: "unlock: keypad %@ after %.1f s", keypad.up ? "ready" : "not ready", preparedAt.timeIntervalSince(started)))
         if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
@@ -318,6 +322,7 @@ extension Companion {
     // ⌘L: like pressing the phone's power button, screen off and locked.
     @objc func lockPhone() {
         unlockCancelled = true   // an unlock in progress stops before entering anything
+        unlockPrompt?.invalidate()   // and its Touch ID prompt closes
         guard let s = app?.session ?? link else { return }
         DispatchQueue.main.async { s.key(223) }   // KEYCODE_SLEEP
         clog("phone locked from the Mac")
