@@ -92,6 +92,8 @@ check(PhoneOutput.customKeypad("<node resource-id=\"com.android.systemui:id/key1
       "standard Android keypad (separate keys) isn't a custom one")
 check(PhoneOutput.customKeypad("") == nil, "no lock screen dump")
 check(PhoneOutput.passcodeScreenUp(colorOS), "ColorOS PIN screen up")
+check(!PhoneOutput.passcodeScreenUp("<node resource-id=\"com.android.systemui:id/oplusos_kgd_security_pin_six_view\" />"),
+      "ColorOS PIN view still behind the lock screen (no keypad yet): not ready")
 check(PhoneOutput.passcodeScreenUp("<node resource-id=\"com.android.systemui:id/pinEntry\" />"), "standard PIN screen up")
 check(!PhoneOutput.passcodeScreenUp("<node content-desc=\"Scanning face\" /><node content-desc=\"Device locked\" />"),
       "face unlock still scanning: no PIN pad yet")

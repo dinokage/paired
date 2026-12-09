@@ -100,10 +100,12 @@ enum PhoneOutput {
         return nil
     }
 
-    // `uiautomator dump`: is a PIN or password entry up (custom or standard keypad, or a password field)?
+    // `uiautomator dump`: is a PIN or password entry ready to type into? ColorOS keeps its PIN view behind the lock
+    // screen until you swipe up, so there it only counts once the keypad itself is in the tree.
     static func passcodeScreenUp(_ xml: String) -> Bool {
-        customKeypad(xml) != nil || ["/pinEntry\"", "/passwordEntry\"", "/key1\"", "pin_six_view", "pinColorNumericKeyboard"]
-            .contains { xml.contains($0) }
+        if customKeypad(xml) != nil { return true }
+        if xml.contains("oplusos_kgd_security_pin") { return false }   // ColorOS PIN view, keypad still hidden
+        return ["/pinEntry\"", "/passwordEntry\"", "/key1\""].contains { xml.contains($0) }
     }
 
     // Centre of a digit on a phone keypad: 1 2 3 / 4 5 6 / 7 8 9 / _ 0 _.

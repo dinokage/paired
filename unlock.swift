@@ -147,15 +147,18 @@ extension Companion {
         // it hasn't appeared. A key sent before the keypad is up gets swallowed.
         let screen = PhoneOutput.screenSize(shell("wm size"))
         var pad: (x: Double, y: Double, w: Double, h: Double)?
+        var passcodeUp = false
         for attempt in 0 ..< 7 {
             let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
-            if PhoneOutput.passcodeScreenUp(xml) { pad = PhoneOutput.customKeypad(xml); break }
-            if attempt >= 1, let screen {
+            if PhoneOutput.passcodeScreenUp(xml) { pad = PhoneOutput.customKeypad(xml); passcodeUp = true; break }
+            if let screen {   // swipe up right away: some phones (ColorOS while mirroring) keep the PIN pad behind it
                 let x = Int(screen.w / 2)
-                _ = shell("input swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 180")
+                _ = shell("input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 180")
             }
             usleep(700_000)
         }
+        // Never spend the one attempt unless a PIN or password entry is actually on screen.
+        guard passcodeUp else { clog("unlock: the PIN pad didn't appear, nothing typed (saved PIN kept)"); return }
         // Only type into the lock screen, never into an app that is showing.
         func atLockScreen() -> Bool {
             locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='")) && current()
