@@ -107,12 +107,15 @@ extension Companion {
         let started = Date()
         defer { DispatchQueue.main.async { self.unlocking = false } }
         func shell(_ c: String) -> String { Session.adb(["-s", serial, "shell", c], timeout: 8) }
+        // Checked on the phone right before every wake, swipe, tap or key: a swipe on a ringing call answers it,
+        // taps land on the call screen. Any call, ringing or active, stops the unlock.
+        let callGuard = "dumpsys telephony.registry 2>/dev/null | grep -qE \"mCallState=[12]\" && { echo PAIRED_CALL; exit; }; "
         func locked() -> Bool? { PhoneOutput.lockScreenShowing(shell("dumpsys window policy | grep -E '^ *showing='")) }
         func current() -> Bool { guard let mirror else { return true }; return DispatchQueue.main.sync { app?.session === mirror } }
         func showKeypad() {   // wake, open the PIN screen, and swipe it into view (ColorOS keeps it behind while mirroring)
             let size = PhoneOutput.screenSize(shell("wm size"))
             let x = Int((size?.w ?? 1080) / 2), h = size?.h ?? 2400
-            _ = shell("(cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(h * 0.85)) \(x) \(Int(h * 0.35)) 120")
+            _ = shell("\(callGuard)(cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(h * 0.85)) \(x) \(Int(h * 0.35)) 120")
         }
 
         // One round trip for the checks: lock screen, unlocked since restart, pairing secret.
@@ -163,7 +166,7 @@ extension Companion {
             // Fast path, one round trip: wake, open the PIN screen, swipe up (ColorOS keeps it behind the lock screen
             // while mirroring), and wait on the phone for SystemUI to report it up.
             let out = shell("""
-                (cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 120
+                \(callGuard)(cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 120
                 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
                   s=$(dumpsys activity service com.android.systemui/.SystemUIService LockIconViewController 2>/dev/null | grep -m1 mIsBouncerShowing)
                   f=$(dumpsys activity service com.android.systemui/.SystemUIService DeviceEntryFaceAuthRepositoryImpl 2>/dev/null | grep -m1 _isAuthRunning)
@@ -172,6 +175,7 @@ extension Companion {
                   sleep 0.15
                 done
                 """)
+            if out.contains("PAIRED_CALL") { clog("unlock: a call is ringing or active, stopped"); return (false, nil) }
             if out.contains("PAIRED_UP") {
                 let known = PhoneOutput.decodeKeypad(UserDefaults.standard.string(forKey: padKey) ?? "")
                 if known.known, UserDefaults.standard.object(forKey: padKey + ".len") != nil { return (true, known.pad) }
@@ -187,7 +191,7 @@ extension Companion {
                 for _ in 0 ..< 5 {
                     let learned = learnPad()
                     if learned.known { return (true, learned.pad) }
-                    _ = shell("input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 150")
+                    if shell("\(callGuard)input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 150").contains("PAIRED_CALL") { return (false, nil) }
                     usleep(350_000)
                 }
             }
@@ -273,7 +277,9 @@ extension Companion {
             let settle = 0.7 - Date().timeIntervalSince(preparedAt)
             if settle > 0 { usleep(useconds_t(settle * 1_000_000)) }
             let typedAt = Date()
-            _ = shell(keys.joined(separator: "; "))
+            if shell(callGuard + keys.joined(separator: "; ")).contains("PAIRED_CALL") {
+                clog("unlock: a call is ringing or active, nothing typed"); return false
+            }
             clog(String(format: "unlock: PIN entered %.1f s after Touch ID (took %.1f s)", typedAt.timeIntervalSince(approved), Date().timeIntervalSince(typedAt)))
             // Some phones submit on the last digit; the others need Return (sent once, only to the lock screen).
             var sentReturn = false
@@ -283,7 +289,7 @@ extension Companion {
                     clog(String(format: "phone unlocked from the Mac, %.1f s after Touch ID", Date().timeIntervalSince(approved)))
                     return true
                 }
-                if i == 4 && !sentReturn, atLockScreen() { _ = shell("input -d 0 keyevent 66"); sentReturn = true }
+                if i == 4 && !sentReturn, atLockScreen() { _ = shell(callGuard + "input -d 0 keyevent 66"); sentReturn = true }
             }
             return false
         }
@@ -294,7 +300,7 @@ extension Companion {
         guard let before = failedBefore, let now = failedNow, now <= before,
               !DispatchQueue.main.sync(execute: { unlockCancelled }) else { return }
         clog("unlock: the phone didn't take the PIN (no attempt counted); trying once more on a fresh PIN pad")
-        _ = shell("input keyevent 223")
+        if shell(callGuard + "input keyevent 223").contains("PAIRED_CALL") { clog("unlock: a call came in, not retrying"); return }
         usleep(500_000)
         keypad = prepare(); preparedAt = Date()
         guard keypad.up, atLockScreen() else { return }
