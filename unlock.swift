@@ -152,8 +152,20 @@ extension Companion {
         }
         let screen = PhoneOutput.screenSize(shell("wm size"))
         let padKey = "keypad.\(phone).\(screen.map { "\(Int($0.w))x\(Int($0.h))" } ?? "?")"
-        func learnPad() -> (known: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {   // slow (~1-5 s): once per phone
-            let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
+        func dump() -> String { shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml") }
+        func learnPad() -> (known: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {   // ~1-2 s, while Touch ID asks
+            var xml = dump()
+            // Face-scan mode (ColorOS, after the phone has slept): the number pad only appears once
+            // "Enter password" is tapped. Tap it (only that button, read from the screen just now), then look again.
+            if let b = PhoneOutput.passwordButtonCenter(xml) {
+                if shell("\(callGuard)input -d 0 tap \(Int(b.x)) \(Int(b.y))").contains("PAIRED_CALL") { return (false, nil) }
+                clog("unlock: PIN screen was in face-scan mode; opened the number pad")
+                for _ in 0 ..< 6 {
+                    usleep(250_000)
+                    xml = dump()
+                    if PhoneOutput.passcodeScreenUp(xml) { break }
+                }
+            }
             guard PhoneOutput.passcodeScreenUp(xml) else { return (false, nil) }
             let pad = PhoneOutput.customKeypad(xml)
             UserDefaults.standard.set(PhoneOutput.encodeKeypad(pad), forKey: padKey)
@@ -177,14 +189,10 @@ extension Companion {
                 """)
             if out.contains("PAIRED_CALL") { clog("unlock: a call is ringing or active, stopped"); return (false, nil) }
             if out.contains("PAIRED_UP") {
-                let known = PhoneOutput.decodeKeypad(UserDefaults.standard.string(forKey: padKey) ?? "")
-                if known.known, UserDefaults.standard.object(forKey: padKey + ".len") != nil { return (true, known.pad) }
-                // First time, or the PIN length isn't known yet: look at the screen. If that look fails (it can while
-                // mirroring), the keypad position learned before still holds.
+                // Always look: whether the number pad is actually on screen depends on the phone's mode (face scan or
+                // not). Typing at remembered positions on a screen without the pad was why sleeping phones failed.
                 let learned = learnPad()
-                if learned.known { return (true, learned.pad) }
-                if known.known { return (true, known.pad) }
-                return (false, nil)
+                return (learned.known, learned.pad)
             }
             if out.contains("PAIRED_NOSIGNAL") {
                 // Phones that don't report it: look at the screen instead (slower).

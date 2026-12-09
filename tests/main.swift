@@ -134,5 +134,13 @@ check(PhoneOutput.failedAttempts("") == nil, "phone doesn't report attempts")
 check(PhoneOutput.pinLength("resource-id=\"com.android.systemui:id/oplusos_kgd_security_pin_six_view\"") == 6, "ColorOS 6-digit PIN pad")
 check(PhoneOutput.pinLength("resource-id=\"com.android.systemui:id/pinEntry\"") == 0, "PIN pad of any length")
 
+let faceMode = """
+<node resource-id="com.android.systemui:id/oplusos_kgd_security_pin_six_view" bounds="[0,0][1080,2400]"/><node text="Enter password" resource-id="com.android.systemui:id/showPasswordButton" class="android.widget.Button" bounds="[350,1662][730,1746]"/>
+"""
+let fc = PhoneOutput.passwordButtonCenter(faceMode)
+check(fc != nil && fc!.x == 540 && fc!.y == 1704, "face-scan mode: Enter password button found")
+check(PhoneOutput.passcodeScreenUp(faceMode) == false, "face-scan mode: pad not up yet")
+check(PhoneOutput.passwordButtonCenter("<node resource-id=\"com.android.systemui:id/pinEntry\" bounds=\"[0,0][10,10]\"/>") == nil, "no Enter password button")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

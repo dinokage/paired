@@ -115,6 +115,20 @@ enum PhoneOutput {
 
     // `uiautomator dump`: is a PIN or password entry ready to type into? ColorOS keeps its PIN view behind the lock
     // screen until you swipe up, so there it only counts once the keypad itself is in the tree.
+    // ColorOS with face unlock: after the phone has slept, its PIN screen opens in face-scan mode with an
+    // "Enter password" button and no number pad. Centre of that button, if it's showing and the pad isn't.
+    static func passwordButtonCenter(_ xml: String) -> (x: Double, y: Double)? {
+        guard customKeypad(xml) == nil else { return nil }
+        for node in xml.components(separatedBy: "<node").dropFirst() where node.contains("/showPasswordButton\"") {
+            guard let r = node.range(of: "bounds=\"[") else { continue }
+            let nums = node[r.upperBound...].prefix { $0 != "\"" }
+                .split(whereSeparator: { !$0.isNumber }).compactMap { Double($0) }
+            guard nums.count == 4, nums[2] > nums[0], nums[3] > nums[1] else { continue }
+            return ((nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2)
+        }
+        return nil
+    }
+
     static func passcodeScreenUp(_ xml: String) -> Bool {
         if customKeypad(xml) != nil { return true }
         if xml.contains("oplusos_kgd_security_pin") { return false }   // ColorOS PIN view, keypad still hidden
