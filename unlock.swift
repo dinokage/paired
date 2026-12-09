@@ -148,6 +148,8 @@ extension Companion {
         var preparedAt = Date()
         if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
         guard allowed else { clog("unlock: Touch ID cancelled"); return }
+        let approved = Date()
+        clog(String(format: "unlock: Touch ID approved after %.1f s", approved.timeIntervalSince(started)))
         guard current(), UnlockStore.phoneFingerprint(serial) == saved, let pin = UnlockStore.load(phone) else {
             clog("unlock: mirror changed or the saved PIN couldn't be read"); return
         }
@@ -188,7 +190,7 @@ extension Companion {
         for i in 0 ..< 15 {
             usleep(200_000)
             if locked() == false {
-                clog(String(format: "phone unlocked from the Mac (%.1f s)", Date().timeIntervalSince(started)))
+                clog(String(format: "phone unlocked from the Mac, %.1f s after Touch ID", Date().timeIntervalSince(approved)))
                 return
             }
             if i == 4 && !sentReturn, atLockScreen() { _ = shell("input -d 0 keyevent 66"); sentReturn = true }
