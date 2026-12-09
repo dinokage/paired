@@ -112,7 +112,7 @@ extension Companion {
         func showKeypad() {   // wake, open the PIN screen, and swipe it into view (ColorOS keeps it behind while mirroring)
             let size = PhoneOutput.screenSize(shell("wm size"))
             let x = Int((size?.w ?? 1080) / 2), h = size?.h ?? 2400
-            _ = shell("input keyevent 224; wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(h * 0.85)) \(x) \(Int(h * 0.35)) 120")
+            _ = shell("(cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(h * 0.85)) \(x) \(Int(h * 0.35)) 120")
         }
 
         // One round trip for the checks: lock screen, unlocked since restart, pairing secret.
@@ -163,10 +163,12 @@ extension Companion {
             // Fast path, one round trip: wake, open the PIN screen, swipe up (ColorOS keeps it behind the lock screen
             // while mirroring), and wait on the phone for SystemUI to report it up.
             let out = shell("""
-                input keyevent 224; wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 120
-                for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                (cmd power wakeup 0 >/dev/null 2>&1 || input keyevent 224); wm dismiss-keyguard; input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 120
+                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
                   s=$(dumpsys activity service com.android.systemui/.SystemUIService LockIconViewController 2>/dev/null | grep -m1 mIsBouncerShowing)
-                  case "$s" in *true*) echo PAIRED_UP; break;; "") echo PAIRED_NOSIGNAL; break;; esac
+                  f=$(dumpsys activity service com.android.systemui/.SystemUIService DeviceEntryFaceAuthRepositoryImpl 2>/dev/null | grep -m1 _isAuthRunning)
+                  case "$s" in "") echo PAIRED_NOSIGNAL; break;; esac
+                  case "$s$f" in *true*true*) ;; *true*) echo PAIRED_UP; break;; esac
                   sleep 0.15
                 done
                 """)
@@ -257,7 +259,16 @@ extension Companion {
             }
             return "input -d 0 text \(PhoneOutput.shellQuote(String(c)))"
         }
+        // Face unlock: waking the phone starts a face scan, and taps made while it runs (or as it fails) are lost.
+        func waitForFaceScan() {
+            for _ in 0 ..< 20 {
+                let f = shell("dumpsys activity service com.android.systemui/.SystemUIService DeviceEntryFaceAuthRepositoryImpl 2>/dev/null | grep -m1 _isAuthRunning")
+                guard f.contains("true") else { return }
+                usleep(150_000)
+            }
+        }
         func typeAndWait() -> Bool {
+            waitForFaceScan()
             // The PIN screen is reported up as soon as it starts sliding in; keys pressed before it settles are lost.
             let settle = 0.7 - Date().timeIntervalSince(preparedAt)
             if settle > 0 { usleep(useconds_t(settle * 1_000_000)) }
