@@ -184,6 +184,7 @@ extension Companion {
         }
         var keypad = prepare()
         var preparedAt = Date()
+        clog(String(format: "unlock: keypad %@ after %.1f s", keypad.up ? "ready" : "not ready", preparedAt.timeIntervalSince(started)))
         if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
         guard allowed else { clog("unlock: Touch ID cancelled"); return }
         let approved = Date()
@@ -192,7 +193,11 @@ extension Companion {
             clog("unlock: mirror changed or the saved PIN couldn't be read"); return
         }
         // The keypad may have closed while you took your time with Touch ID.
-        if !keypad.up || Date().timeIntervalSince(preparedAt) > 8 { keypad = prepare(); preparedAt = Date() }
+        if !keypad.up || Date().timeIntervalSince(preparedAt) > 8 {
+            let t = Date()
+            keypad = prepare(); preparedAt = Date()
+            clog(String(format: "unlock: keypad prepared again: %@ in %.1f s", keypad.up ? "ready" : "not ready", preparedAt.timeIntervalSince(t)))
+        }
         // Never spend the one attempt unless a PIN or password entry is actually on screen.
         guard keypad.up else { clog("unlock: the PIN pad didn't appear, nothing typed (saved PIN kept)"); return }
         // Only type into the lock screen, never into an app that is showing (one round trip).
@@ -223,7 +228,9 @@ extension Companion {
             }
             return "input -d 0 text \(PhoneOutput.shellQuote(String(c)))"
         }
+        let typedAt = Date()
         _ = shell(keys.joined(separator: "; "))
+        clog(String(format: "unlock: PIN entered %.1f s after Touch ID (took %.1f s)", typedAt.timeIntervalSince(approved), Date().timeIntervalSince(typedAt)))
         // Some phones submit on the last digit; the others need Return (sent once, only to the lock screen).
         var sentReturn = false
         for i in 0 ..< 15 {

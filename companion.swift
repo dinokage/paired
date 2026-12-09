@@ -94,6 +94,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             self?.post(id: id, title: title, subtitle: "", body: body, category: "update", package: nil, sound: false)
         }
         updater.start()
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.queue.async { self?.revealHiddenNotifications() }   // same queue as the notification bookkeeping
+        }
         // A notification posted by an app's notifier was clicked: open that app on the phone.
         DistributedNotificationCenter.default().addObserver(forName: .init("io.github.mr-robot6967.paired.openApp"),
                                                             object: nil, queue: .main) { [weak self] n in
@@ -557,19 +560,47 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if !fresh.isEmpty { clog("new phone notifications: \(fresh.count) (mode \(modeText))") }
         if ringer == 0 || zen == 2 || zen == 3 { return }   // silent: calls only   // don't replay everything already on the phone
         AppIcons.fetch(fresh.prefix(5).map(\.pkg), serial: s)   // first time an app notifies: get its icon
+        // Like an iPhone's "Show Previews: When Unlocked": while this Mac is locked, show just the app and
+        // "Notification"; the sender and message fill in when you unlock it.
+        let macLocked = Companion.macLocked()
         for n in fresh.prefix(5) {
             delivered[n.phoneKey, default: []].append(n.key)
-            let name = Companion.appName(n.pkg), body = previews ? n.text : "New notification", sound = ringer == 2 && zen == 0
-            if let app = Notifiers.bundle(n.pkg, name: name) {
-                // Posted by that app's own notifier, so it shows the app's logo and name, not Paired's.
-                notifierPkg[n.key] = n.pkg
-                Notifiers.post(app, id: n.key, title: n.title, body: body, sound: sound)
-                clog("posted '\(name)' as the app")
-            } else {
-                post(id: n.key, title: name, subtitle: n.title, body: body, category: "app", package: n.pkg, sound: sound)
-            }
+            let name = Companion.appName(n.pkg), sound = ringer == 2 && zen == 0
+            let full = (title: n.title, body: previews ? n.text : "New notification")
+            let shown = macLocked ? (title: "", body: "Notification") : full
+            if macLocked { hiddenUntilUnlock[n.key] = (n.pkg, name, full.title, full.body) }
+            showNotification(id: n.key, pkg: n.pkg, name: name, title: shown.title, body: shown.body, sound: sound)
         }
         if seen.count > 2000 { seen.removeAll(); seeded = false }
+    }
+
+    // A phone notification on the Mac: through the app's own notifier (its logo and name), else as Paired.
+    private func showNotification(id: String, pkg: String, name: String, title: String, body: String, sound: Bool) {
+        if let app = Notifiers.bundle(pkg, name: name) {
+            notifierPkg[id] = pkg   // on `queue`, like the rest of the notification bookkeeping
+            Notifiers.post(app, id: id, title: title, body: body, sound: sound)
+            clog("posted '\(name)' as the app")
+        } else {
+            post(id: id, title: name, subtitle: title, body: body, category: "app", package: pkg, sound: sound)
+        }
+    }
+
+    // Notifications that arrived while the Mac was locked, with their real text (memory only, never written down).
+    private var hiddenUntilUnlock: [String: (pkg: String, name: String, title: String, body: String)] = [:]
+
+    static func macLocked() -> Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    // The Mac was unlocked: fill in the ones posted while it was locked (same id, so they're replaced in place, silently).
+    private func revealHiddenNotifications() {
+        let pending = hiddenUntilUnlock
+        hiddenUntilUnlock = [:]
+        let stillThere = Set(delivered.values.joined())
+        for (id, n) in pending where stillThere.contains(id) {
+            showNotification(id: id, pkg: n.pkg, name: n.name, title: n.title, body: n.body, sound: false)
+        }
+        if !pending.isEmpty { clog("Mac unlocked: showing \(pending.count) notification preview(s)") }
     }
 
     func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
