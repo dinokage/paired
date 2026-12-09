@@ -35,7 +35,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private let callQueue = DispatchQueue(label: "calls")
     private var tickCount = 0
     private var seen = Set<String>()
-    private var delivered: [String: [String]] = [:]   // phone notification key -> Mac notification ids
+    private var delivered: [String: [String]] = [:]
+    private var notifierPkg: [String: String] = [:]   // Mac notification id -> phone app, for ones its notifier posted   // phone notification key -> Mac notification ids
     private var seeded = false
     private var callState = 0
     private var inputChecked: String?   // phone known to accept taps and keys from this Mac
@@ -93,6 +94,11 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             self?.post(id: id, title: title, subtitle: "", body: body, category: "update", package: nil, sound: false)
         }
         updater.start()
+        // A notification posted by an app's notifier was clicked: open that app on the phone.
+        DistributedNotificationCenter.default().addObserver(forName: .init("io.github.mr-robot6967.paired.openApp"),
+                                                            object: nil, queue: .main) { [weak self] n in
+            if let pkg = n.object as? String { self?.app?.openMirror(app: pkg) }
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.imagePosition = .imageLeading
         statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -541,6 +547,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             let ids = gone.flatMap { delivered[$0] ?? [] }
             gone.forEach { delivered[$0] = nil }
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+            var byApp: [String: [String]] = [:]
+            for id in ids { if let pkg = notifierPkg.removeValue(forKey: id) { byApp[pkg, default: []].append(id) } }
+            for (pkg, list) in byApp { Notifiers.remove(list, pkg: pkg) }
             clog("cleared \(ids.count) on the Mac (gone from the phone)")
         }
         if !seeded { seeded = true; clog("seeded with \(seen.count) existing notifications"); return }
@@ -549,8 +558,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         AppIcons.fetch(fresh.prefix(5).map(\.pkg), serial: s)   // first time an app notifies: get its icon
         for n in fresh.prefix(5) {
             delivered[n.phoneKey, default: []].append(n.key)
-            post(id: n.key, title: Companion.appName(n.pkg), subtitle: n.title,
-                 body: previews ? n.text : "New notification", category: "app", package: n.pkg, sound: ringer == 2 && zen == 0)
+            let name = Companion.appName(n.pkg), body = previews ? n.text : "New notification", sound = ringer == 2 && zen == 0
+            if let app = Notifiers.bundle(n.pkg, name: name) {
+                // Posted by that app's own notifier, so it shows the app's logo and name, not Paired's.
+                notifierPkg[n.key] = n.pkg
+                Notifiers.post(app, id: n.key, title: n.title, body: body, sound: sound)
+                clog("posted '\(name)' as the app")
+            } else {
+                post(id: n.key, title: name, subtitle: n.title, body: body, category: "app", package: n.pkg, sound: sound)
+            }
         }
         if seen.count > 2000 { seen.removeAll(); seeded = false }
     }
@@ -651,6 +667,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
+    @objc func toggleNotifiers() { Notifiers.enabled.toggle() }
     @objc func installUpdate() { updater.install() }
     @objc func checkUpdates() { updater.check(userInitiated: true) }
     @objc func toggleAutoUpdate() { updater.automatic.toggle() }
@@ -1285,6 +1302,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Play Call Audio on Mac", #selector(toggleCallAudio), callAudioOn))
         settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
         settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
+        settings.addItem(toggle("Show Notifications as the Phone App", #selector(toggleNotifiers), Notifiers.enabled))
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
         settings.addItem(.separator())
         settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))

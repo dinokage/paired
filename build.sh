@@ -16,7 +16,9 @@ for s in 16 32 128 256 512; do
   sips -z $((s*2)) $((s*2)) build/icon.png --out build/icon.iconset/icon_${s}x${s}@2x.png >/dev/null
 done
 iconutil -c icns build/icon.iconset -o "$APP/Contents/Resources/icon.icns"
-cp relay/paired-relay.dex "$APP/Contents/Resources/"   # phone-side relay, built by relay/build.sh
+cp relay/paired-relay.dex "$APP/Contents/Resources/"   # phone-side helpers, built by relay/build.sh
+# Template for the per-app notifier apps (see appicons.swift, notifier.swift).
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 notifier.swift -o "$APP/Contents/Resources/PairedNotifier"
 cat > "$APP/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
