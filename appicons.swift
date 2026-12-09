@@ -21,6 +21,18 @@ enum AppIcons {
         return dir.appendingPathComponent(pkg + ".png")
     }
 
+    // The app's name as the phone shows it, once fetched.
+    static func name(_ pkg: String) -> String? {
+        guard let f = file(pkg)?.deletingPathExtension().appendingPathExtension("name"),
+              let s = try? String(contentsOf: f, encoding: .utf8) else { return nil }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : String(t.prefix(40))
+    }
+    private static func hasName(_ pkg: String) -> Bool {
+        guard let f = file(pkg)?.deletingPathExtension().appendingPathExtension("name") else { return true }
+        return FileManager.default.fileExists(atPath: f.path)
+    }
+
     static func cached(_ pkg: String) -> URL? {
         guard let f = file(pkg), FileManager.default.fileExists(atPath: f.path) else { return nil }
         return f
@@ -29,13 +41,19 @@ enum AppIcons {
     // Fetch icons Paired doesn't have yet (one quick run on the phone for all of them).
     static func fetch(_ packages: [String], serial: String) {
         lock.lock()
-        let need = Array(Set(packages.filter { cached($0) == nil && !missing.contains($0) && file($0) != nil })).sorted()
+        let need = Array(Set(packages.filter { (cached($0) == nil || !hasName($0)) && !missing.contains($0) && file($0) != nil })).sorted()
         lock.unlock()
         guard !need.isEmpty, Session.ensureHelpers(serial) else { return }
         let out = Session.adb(["-s", serial, "shell", "CLASSPATH=\(Session.helpersPath) app_process / PairedIcon 512 " + need.joined(separator: " ")], timeout: 20)
         for line in out.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 1)
-            guard parts.count == 2, let f = file(String(parts[0])) else { continue }
+            let parts = line.split(separator: " ")
+            guard parts.count >= 2, let f = file(String(parts[0])) else { continue }
+            // "pkg <png base64> <name base64>"; older helpers send no name. Every app gets a .name file (maybe empty)
+            // so it is asked only once.
+            let label = parts.count >= 3 ? Data(base64Encoded: String(parts[2]).trimmingCharacters(in: .whitespaces))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "" : ""
+            let clean = String(label.filter { !$0.isNewline && $0 != "\u{0}" }.prefix(40))
+            try? clean.write(to: f.deletingPathExtension().appendingPathExtension("name"), atomically: true, encoding: .utf8)
             if parts[1] != "-", let png = Data(base64Encoded: String(parts[1]).trimmingCharacters(in: .whitespaces)), png.count > 100 {
                 try? png.write(to: f, options: .atomic)
             } else {

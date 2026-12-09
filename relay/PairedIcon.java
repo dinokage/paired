@@ -50,6 +50,9 @@ public final class PairedIcon {
         Object argb = enumValue(config, "ARGB_8888");
         Object png = enumValue(format, "PNG");
         Method getIcon = pm.getClass().getMethod("getApplicationIcon", String.class);
+        Class<?> appInfo = Class.forName("android.content.pm.ApplicationInfo");
+        Method getInfo = pm.getClass().getMethod("getApplicationInfo", String.class, int.class);
+        Method getLabel = pm.getClass().getMethod("getApplicationLabel", appInfo);
 
         for (int i = 1; i < args.length; i++) {
             String pkg = args[i];
@@ -61,7 +64,14 @@ public final class PairedIcon {
                 drawable.getClass().getMethod("draw", canvasClass).invoke(drawable, canvas);
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 bitmap.getMethod("compress", format, int.class, OutputStream.class).invoke(bmp, png, 100, out);
-                System.out.println(pkg + " " + Base64.getEncoder().encodeToString(out.toByteArray()));
+                // The app's own name as the phone shows it (base64, it may contain spaces); "-" if it has none.
+                String label = "-";
+                try {
+                    Object name = getLabel.invoke(pm, getInfo.invoke(pm, pkg, 0));
+                    if (name != null && name.toString().trim().length() > 0)
+                        label = Base64.getEncoder().encodeToString(name.toString().trim().getBytes("UTF-8"));
+                } catch (Throwable ignored) { }
+                System.out.println(pkg + " " + Base64.getEncoder().encodeToString(out.toByteArray()) + " " + label);
             } catch (Throwable t) {
                 System.out.println(pkg + " -");
             }

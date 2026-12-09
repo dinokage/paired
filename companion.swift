@@ -530,7 +530,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     ]
 
     static func appName(_ pkg: String) -> String {
-        names[pkg] ?? (pkg.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? pkg)
+        AppIcons.name(pkg) ?? names[pkg] ?? (pkg.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? pkg)
     }
 
     private func checkNotifications(_ s: String) {
