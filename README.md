@@ -19,9 +19,10 @@ Not affiliated with Apple or Google.
 | | |
 |---|---|
 | **Phone mirroring** | Your phone in a window: click, type, two-finger scroll with momentum, pinch to zoom. Home ⌘1, Recents ⌘2, All apps ⌘3, Notifications ⌘4, Quick Settings ⌘5. Phone audio plays on the Mac, levelled up to a normal volume (Settings → Louder Phone Sound). Works over USB or wirelessly; over Wi-Fi the video goes straight to the Mac instead of through adb, for much less lag. Like iPhone Mirroring, it takes turns with the phone: pick up the phone and the Mac pauses; lock it and the Mac continues. |
-| **Unlock** | **⌘U** brings up the phone's PIN screen so you can type it. Optionally save the PIN (Phone menu → Set Up Touch ID Unlock…, or the same item under Settings in the menu bar icon) and ⌘U unlocks with Touch ID or your Mac password. |
-| **Notifications** | Phone notifications appear on the Mac within about a second, grouped by app. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
-| **Calls** | Your Mac rings with the iPhone ringtone and a Liquid Glass call banner (name, number type and number, contact photo, Decline / Accept). The phone goes quiet while the Mac rings. Drag the banner anywhere; it remembers where. Hear the caller on the Mac (see Limits). Call from the Mac with **Call a Number…** or by clicking any phone number. Missed calls become notifications. |
+| **Unlock and lock** | **⌘U** unlocks the phone with your Mac's Touch ID (or Mac password) in about 2 seconds, once you've saved its PIN (Settings → Set Up Touch ID Unlock…). If you unlocked your Mac with Touch ID in the last few minutes, there's no prompt at all. Without a saved PIN, ⌘U just brings up the phone's PIN screen. **⌘L** locks the phone. Works with standard Android keypads and with ColorOS (realme, OPPO, OnePlus), whose keypad is tapped. |
+| **Opens when your phone connects** | When the phone connects, its window opens by itself and unlocks with Touch ID, like iPhone Mirroring. Not while you're using the phone, while your Mac is locked or you're away, or twice for the same connection. Switch off in Settings. |
+| **Notifications** | Phone notifications appear on the Mac within about a second, **with the phone app's own name and icon** (WhatsApp's look like WhatsApp's): macOS asks once per app whether it may notify. Like an iPhone's "Show Previews: When Unlocked", the message text is hidden while your Mac is locked and fills in when you unlock it. Click one to open that app in the window. Clearing them on the phone clears them on the Mac. Follows the phone's Ring / Vibrate / Silent and Do Not Disturb. |
+| **Calls** | Your Mac rings with the iPhone ringtone and a Liquid Glass call banner (name, number type and number, contact photo, Decline / Accept). The phone goes quiet while the Mac rings. Drag the banner anywhere; it remembers where. Hear the caller on the Mac (see Limits). Call from the Mac with **Call a Number…** or by clicking any phone number. Calls you make show "Calling…" until they're answered, then a timer. Missed calls come from the phone's own Phone app. Works with dual-SIM phones. |
 | **Universal Clipboard** | Copy on one, paste on the other, in both directions. |
 | **Sharing** | Drag files onto the window to send them to the phone (APKs install). **Import Recent Photos**. **Take Photo with Phone** puts the photo on the Mac clipboard. |
 | **Handoff** | **Open This Page on Phone** sends the page from Safari, Chrome, Brave, Edge, Arc or Vivaldi. |
@@ -78,7 +79,8 @@ Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 
 ## Security and privacy
 
-- **Touch ID unlock is off unless you set it up.** It stores your phone's PIN or password in the Mac's login keychain. Paired checks Touch ID (or your Mac password) before typing it, but that check is made by the app, not enforced by the keychain, so treat anyone with access to your Mac account as able to unlock your phone. Paired tries once, removes the PIN if the phone stays locked, and never types it after a phone restart until you've unlocked by hand. Patterns aren't supported. Because Paired isn't signed with a developer certificate, macOS may ask for your login password the first time it reads the PIN after an update.
+- **Notifications as the phone app.** For each phone app that notifies, Paired creates a small notifier app (that app's name and icon, read from the phone) in `~/Library/Application Support/io.github.mr-robot6967.paired/Notifiers`. They only post notifications Paired hands them. Turn this off in Settings → Show Notifications as the Phone App.
+- **Touch ID unlock is off unless you set it up.** It stores your phone's PIN or password in the Mac's login keychain. Paired checks Touch ID (or your Mac password) before typing it, but that check is made by the app, not enforced by the keychain, so treat anyone with access to your Mac account as able to unlock your phone. Paired tries once, removes the PIN if the phone stays locked, and never types it after a phone restart until you've unlocked by hand. Patterns aren't supported. The PIN is entered on the phone with Android's `input` command, one character at a time: apps on the phone can't see that, but anything with adb access to the phone could. Releases are signed with the same certificate every time, so after you choose Always Allow once, macOS doesn't ask again after updates.
 - Everything stays between your Mac and your phone. Paired has no server and no analytics. Apart from your own phone, it only contacts GitHub to check for and download updates (sending nothing but its version number); Find My opens Google's page in your browser.
 - **Updates are verified.** Paired installs an update only if the download matches the SHA-256 published in the release notes and contains Paired itself.
 - **Pairing secret.** While the phone is plugged in, Paired stores a random secret in a file only the phone's debugging shell can read. Every wireless connection must match it, so another device can't pose as your phone.
@@ -103,6 +105,9 @@ These come from Android or macOS, not Paired:
 - Banking and DRM apps may show black in the mirror window.
 
 ## Credits
+
+Thanks to [Dinesh Yerra (@dinokage)](https://github.com/dinokage) for the Xiaomi / MIUI and Android 11 fixes and the first version of unlocking from the Mac.
+
 
 Built on [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile (Apache 2.0), which runs on the phone. Paired is a separate Mac client.
 
