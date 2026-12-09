@@ -71,6 +71,11 @@ check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 Notification
 check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 StatusBar}"), "lock screen (Android 10)")
 check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 com.example/com.example.StatusBarActivity}"), "an app")
 check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=null"), "nothing focused")
+// realme, Android 16, while mirroring (scrcpy adds a display): the first line is the extra display's.
+check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=null\n  mCurrentFocus=Window{9fd121a u0 NotificationShade}\n    mFocusedWindow=Window{9fd121a u0 NotificationShade}"),
+      "lock screen focused on the main display while mirroring")
+check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a u0 com.example/com.example.Main}\n  mCurrentFocus=Window{2b u0 NotificationShade}"),
+      "an app focused on another display: don't type")
 
 // ColorOS (realme, Android 16): the PIN pad is one custom view; its bounds come from `uiautomator dump`.
 let colorOS = """

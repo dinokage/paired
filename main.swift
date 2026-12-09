@@ -605,17 +605,25 @@ final class Session {
     private var relayProcess: Process?
     static var relayChecked = Set<String>()
 
-    private func startRelay(socketName: String, connections: Int) {
-        guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex"),
-              let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host) else { return }
-        let remote = "/data/local/tmp/paired-relay.dex"
-        Session.serverLock.lock(); var checked = Session.relayChecked.contains(serial); Session.serverLock.unlock()
-        if checked, Session.adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" { checked = false }
+    // The phone-side helpers (relay/: direct Wi-Fi channel, app icons), copied over when missing or changed.
+    static let helpersPath = "/data/local/tmp/paired-relay.dex"
+    @discardableResult static func ensureHelpers(_ serial: String) -> Bool {
+        guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex") else { return false }
+        let remote = helpersPath
+        serverLock.lock(); var checked = relayChecked.contains(serial); serverLock.unlock()
+        if checked, adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" { checked = false }
         if !checked {
-            let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
-            if remoteSum != Session.md5(dex) { _ = Session.adb(["-s", serial, "push", dex, remote], timeout: 60) }
-            Session.serverLock.lock(); Session.relayChecked.insert(serial); Session.serverLock.unlock()
+            let remoteSum = adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
+            if remoteSum != md5(dex) { _ = adb(["-s", serial, "push", dex, remote], timeout: 60) }
+            serverLock.lock(); relayChecked.insert(serial); serverLock.unlock()
         }
+        return true
+    }
+
+    private func startRelay(socketName: String, connections: Int) {
+        guard let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host),
+              Session.ensureHelpers(serial) else { return }
+        let remote = Session.helpersPath
         let port = UInt16.random(in: 30000 ... 39999)
         let secret = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
         let p = Process(), out = Pipe()
@@ -1221,6 +1229,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
         phoneMenu.addItem(withTitle: "Phone (Contacts & Keypad)…", action: #selector(goDialer), keyEquivalent: "k").target = self
         phoneMenu.addItem(withTitle: "Unlock Phone", action: #selector(goUnlock), keyEquivalent: "u").target = self
+        phoneMenu.addItem(withTitle: "Lock Phone", action: #selector(goLock), keyEquivalent: "l").target = self
         // Also here: on a crowded or notched menu bar the Paired icon can be hidden.
         phoneMenu.addItem(withTitle: "Set Up Touch ID Unlock…", action: #selector(goUnlockSetUp), keyEquivalent: "").target = self
         phoneMenu.addItem(withTitle: "Forget Saved Phone PIN", action: #selector(goUnlockForget), keyEquivalent: "").target = self
@@ -1335,6 +1344,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
     @objc func goUnlock() { companion.unlockPhone() }
+    @objc func goLock() { companion.lockPhone() }
     @objc func goUnlockSetUp() { companion.setUpUnlock() }
     @objc func goUnlockForget() { companion.forgetUnlock() }
     @objc func goHome() { session?.key(3) }

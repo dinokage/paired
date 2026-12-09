@@ -546,6 +546,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if !seeded { seeded = true; clog("seeded with \(seen.count) existing notifications"); return }
         if !fresh.isEmpty { clog("new phone notifications: \(fresh.count) (mode \(modeText))") }
         if ringer == 0 || zen == 2 || zen == 3 { return }   // silent: calls only   // don't replay everything already on the phone
+        AppIcons.fetch(fresh.prefix(5).map(\.pkg), serial: s)   // first time an app notifies: get its icon
         for n in fresh.prefix(5) {
             delivered[n.phoneKey, default: []].append(n.key)
             post(id: n.key, title: Companion.appName(n.pkg), subtitle: n.title,
@@ -564,6 +565,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if let package {
             c.userInfo = ["package": package]
             c.threadIdentifier = package          // stack by app, like an iPhone
+            if let icon = AppIcons.attachment(package) { c.attachments = [icon] }   // the app's own icon as the picture
         }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil)) { err in
             clog("posted '\(title)': \(err?.localizedDescription ?? "ok")")
@@ -1253,6 +1255,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
         menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
         menu.addItem(item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u"))
+        menu.addItem(item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready, key: "l"))
         menu.addItem(.separator())
         menu.addItem(section("Phone"))
         menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))

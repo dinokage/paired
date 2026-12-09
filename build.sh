@@ -8,7 +8,7 @@ rm -rf "$APP"
 mkdir -p build/icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Apple silicon, runs on macOS 12 Monterey and later. (Without an explicit target the compiler would mark
 # the app for this Mac's own macOS version, and it wouldn't open on anything older.)
-swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift \
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift appicons.swift \
   -o "$APP/Contents/MacOS/Paired"
 swift icon.swift
 for s in 16 32 128 256 512; do
@@ -39,7 +39,13 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>NSAppleEventsUsageDescription</key><string>To open the page you're viewing on your phone.</string>
 </dict></plist>
 P
-codesign --force --deep -s - "$APP"
+# Sign with the stable "Paired Code Signing" identity when this Mac has it, so macOS keeps recognising Paired
+# across builds and updates (Keychain "Always Allow" then sticks). Otherwise fall back to ad-hoc signing.
+if security find-certificate -c "Paired Code Signing" >/dev/null 2>&1; then
+  codesign --force --deep -s "Paired Code Signing" --identifier io.github.mr-robot6967.paired "$APP"
+else
+  codesign --force --deep -s - "$APP"
+fi
 echo "built $APP ($VERSION)"
 if [[ "$1" == "--install" ]]; then
   rm -rf /Applications/Paired.app && cp -R "$APP" /Applications/ && echo "installed /Applications/Paired.app"

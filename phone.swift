@@ -74,8 +74,13 @@ enum PhoneOutput {
     }
 
     // `mCurrentFocus=`: keys would go to the lock screen (named differently across Android versions), not to an app.
+    // Phones with more than one display (e.g. while mirroring, which adds a virtual one) print a line per display,
+    // so look at all of them: the lock screen must have focus on one, and no app may have it on any.
     static func lockScreenHasFocus(_ focus: String) -> Bool {
-        ["NotificationShade", "StatusBar", "Keyguard", "Bouncer"].contains { focus.contains(" \($0)}") }
+        let lines = focus.split(separator: "\n").filter { $0.contains("mCurrentFocus=") || $0.contains("mFocusedWindow=") }
+        let lockScreen = lines.contains { l in ["NotificationShade", "StatusBar", "Keyguard", "Bouncer"].contains { l.contains(" \($0)}") } }
+        let app = lines.contains { $0.contains("/") }   // app windows are named package/Activity
+        return lockScreen && !app
     }
 
     // `uiautomator dump` of the lock screen: the PIN pad when it's one custom view that ignores typed keys

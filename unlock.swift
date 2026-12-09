@@ -52,8 +52,13 @@ extension Companion {
             unlockNotice("Phone not connected", "Connect your phone (once with a cable), then set up unlock.")
             return
         }
+        // Paired lives in the menu bar, and macOS keeps such apps' dialogs behind other windows: become a normal app
+        // for the moment and float the dialog, so you actually see it.
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        defer { if app?.mirror?.isVisible != true { NSApp.setActivationPolicy(.accessory) } }
         let a = NSAlert()
+        a.window.level = .floating
         a.messageText = "Unlock your phone with Touch ID"
         a.informativeText = "Enter your phone's PIN or password. It is saved in this Mac's keychain, and anyone who can get into your Mac account may be able to read it. Patterns aren't supported."
         let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 240, height: 24))
@@ -101,6 +106,7 @@ extension Companion {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.waitForMirror(tries: tries - 1) }
         } else {
             unlocking = false
+            clog("unlock: the mirror didn't start, gave up")
         }
     }
 
@@ -112,14 +118,16 @@ extension Companion {
         func current() -> Bool { DispatchQueue.main.sync { app?.session === s } }
         func showKeypad() { _ = shell("input keyevent 224; wm dismiss-keyguard") }
 
-        guard locked() == true else { return }
+        guard locked() == true else { clog("unlock: phone isn't locked"); return }
         // After a restart, Android wants the PIN typed by you: go on only if it clearly says you have.
         let ready = PhoneOutput.unlockedSinceRestart(shell("dumpsys user | grep 'State:'"))
         guard let phone = DispatchQueue.main.sync(execute: { unlockID }), let saved = UnlockStore.savedFingerprint(phone),
               ready, UnlockStore.phoneFingerprint(s.serial) == saved else {
+            clog("unlock: no usable saved PIN (saved: \(DispatchQueue.main.sync { self.unlockSaved }), unlocked since restart: \(ready)); showing the keypad")
             showKeypad()
             return
         }
+        clog("unlock: asking for Touch ID")
 
         let done = DispatchSemaphore(value: 0)
         var allowed = false
@@ -127,8 +135,11 @@ extension Companion {
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone") { ok, _ in
             allowed = ok; done.signal()
         }
-        if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); return }
-        guard allowed, current(), UnlockStore.phoneFingerprint(s.serial) == saved, let pin = UnlockStore.load(phone) else { showKeypad(); return }
+        if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
+        guard allowed else { clog("unlock: Touch ID cancelled"); showKeypad(); return }
+        guard current(), UnlockStore.phoneFingerprint(s.serial) == saved, let pin = UnlockStore.load(phone) else {
+            clog("unlock: mirror changed or the saved PIN couldn't be read"); showKeypad(); return
+        }
 
         showKeypad()
         usleep(600_000)
@@ -147,9 +158,10 @@ extension Companion {
         }
         // Only type into the lock screen, never into an app that is showing.
         func atLockScreen() -> Bool {
-            locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -m1 mCurrentFocus")) && current()
+            locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='")) && current()
         }
-        guard atLockScreen() else { return }
+        clog("unlock: PIN pad \(pad == nil ? "standard or not found" : "custom (tapping)")")
+        guard atLockScreen() else { clog("unlock: lock screen doesn't have focus, nothing typed"); return }
         // One attempt only: repeating a wrong PIN can lock the phone out or wipe it. From the first key on, the PIN
         // is kept only if the phone is seen to unlock, however this ends.
         defer {
@@ -183,6 +195,13 @@ extension Companion {
             usleep(500_000)
             if locked() == false { clog("phone unlocked from the Mac"); return }
         }
+    }
+
+    // ⌘L: like pressing the phone's power button, screen off and locked.
+    @objc func lockPhone() {
+        guard let s = app?.session ?? link else { return }
+        DispatchQueue.main.async { s.key(223) }   // KEYCODE_SLEEP
+        clog("phone locked from the Mac")
     }
 
     private func unlockNotice(_ title: String, _ body: String) {
