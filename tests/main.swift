@@ -100,5 +100,9 @@ check(PhoneOutput.screenSize("Physical size: 1080x2400")! == (1080, 2400), "scre
 check(PhoneOutput.screenSize("Physical size: 1440x3200\nOverride size: 1080x2400")! == (1080, 2400), "override size wins")
 check(PhoneOutput.screenSize("") == nil, "no screen size")
 
+check(PhoneOutput.shellQuote("a") == "'a'", "quote a letter")
+check(PhoneOutput.shellQuote("$x") == "'$x'", "quote a dollar sign")
+check(PhoneOutput.shellQuote("'") == "''\\'''", "quote a single quote")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

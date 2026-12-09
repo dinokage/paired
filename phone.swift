@@ -121,6 +121,9 @@ enum PhoneOutput {
         return (v[0], v[1])
     }
 
+    // One argument for the phone's shell, quoted so nothing in it is interpreted.
+    static func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
     // The phone refused a `content query` (MIUI does this for contacts).
     static func accessDenied(_ output: String) -> Bool {
         output.contains("SecurityException") || output.contains("Permission Denial")

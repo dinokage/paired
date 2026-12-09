@@ -173,24 +173,23 @@ extension Companion {
                 }
             }
         }
+        // Enter it on the phone's own screen (display 0). Not through the mirror: on Android 15+ the mirror is a
+        // separate display whose copy of the lock screen drops all input (DROP_INPUT, SENSITIVE_FOR_PRIVACY).
+        // One `input` command per character; apps can't see other processes, only adb/root could.
         for c in pin {
             guard current() else { return }
-            if let pad, let screen, let d = Int(String(c)), let p = PhoneOutput.keypadCenter(d, in: pad) {
-                // A custom keypad (ColorOS: realme / OPPO / OnePlus) ignores typed keys: tap the digit instead,
-                // through the mirror's touch channel.
-                DispatchQueue.main.sync {
-                    let v = CGPoint(x: p.x * s.size.width / screen.w, y: p.y * s.size.height / screen.h)
-                    s.touch(0, at: v, id: 1); s.touch(1, at: v, id: 1)
-                }
-                usleep(140_000)
+            if let pad, let d = Int(String(c)), let p = PhoneOutput.keypadCenter(d, in: pad) {
+                _ = shell("input -d 0 tap \(Int(p.x)) \(Int(p.y))")   // custom keypad (ColorOS): tap the digit
+            } else if let d = Int(String(c)) {
+                _ = shell("input -d 0 keyevent \(7 + d)")              // KEYCODE_0 ... KEYCODE_9
             } else {
-                DispatchQueue.main.sync { s.text(String(c)) }
-                usleep(80_000)
+                _ = shell("input -d 0 text \(PhoneOutput.shellQuote(String(c)))")
             }
+            usleep(120_000)
         }
         usleep(1_500_000)
         // Some phones submit on the last digit; the others need Return. Never send it to an app.
-        if atLockScreen() { DispatchQueue.main.sync { s.key(66) } }
+        if atLockScreen() { _ = shell("input -d 0 keyevent 66") }
         for _ in 0 ..< 6 {
             usleep(500_000)
             if locked() == false { clog("phone unlocked from the Mac"); return }
