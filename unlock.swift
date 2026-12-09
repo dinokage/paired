@@ -92,78 +92,74 @@ extension Companion {
     }
 
     @objc func unlockPhone() {
-        guard !unlocking else { return }
+        guard !unlocking, let serial = app?.session?.serial ?? serial else { return }
         unlocking = true
-        app?.openMirror()
-        waitForMirror(tries: 40)
+        let mirror = app?.session   // if the mirror is open, it must stay the same one (you haven't picked the phone up)
+        DispatchQueue.global(qos: .userInitiated).async { self.unlock(serial: serial, mirror: mirror) }
     }
 
-    // The mirror may still be connecting.
-    private func waitForMirror(tries: Int) {
-        if let s = app?.session, s.frames > 0 {
-            DispatchQueue.global(qos: .userInitiated).async { self.unlock(s) }
-        } else if tries > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.waitForMirror(tries: tries - 1) }
-        } else {
-            unlocking = false
-            clog("unlock: the mirror didn't start, gave up")
-        }
-    }
-
-    private func unlock(_ s: Session) {
+    // Fast path: the keypad is brought up while you answer Touch ID, the PIN goes in as one command, and the
+    // result is checked every 0.2 s. Every safety check stays: one attempt, typed only into the lock screen,
+    // only after Touch ID, only with a matching pairing secret.
+    private func unlock(serial: String, mirror: Session?) {
+        let started = Date()
         defer { DispatchQueue.main.async { self.unlocking = false } }
-        func shell(_ c: String) -> String { Session.adb(["-s", s.serial, "shell", c], timeout: 8) }
+        func shell(_ c: String) -> String { Session.adb(["-s", serial, "shell", c], timeout: 8) }
         func locked() -> Bool? { PhoneOutput.lockScreenShowing(shell("dumpsys window policy | grep -E '^ *showing='")) }
-        // The mirror is still the one we started with (you haven't picked the phone up or closed the window).
-        func current() -> Bool { DispatchQueue.main.sync { app?.session === s } }
+        func current() -> Bool { guard let mirror else { return true }; return DispatchQueue.main.sync { app?.session === mirror } }
         func showKeypad() { _ = shell("input keyevent 224; wm dismiss-keyguard") }
 
-        guard locked() == true else { clog("unlock: phone isn't locked"); return }
-        // After a restart, Android wants the PIN typed by you: go on only if it clearly says you have.
-        let ready = PhoneOutput.unlockedSinceRestart(shell("dumpsys user | grep 'State:'"))
+        // One round trip for the checks: lock screen, unlocked since restart, pairing secret.
+        let parts = shell("dumpsys window policy | grep -E '^ *showing='; echo @@; dumpsys user | grep 'State:'; echo @@; cat \(Session.tokenPath) 2>/dev/null")
+            .components(separatedBy: "@@")
+        guard parts.count == 3, PhoneOutput.lockScreenShowing(parts[0]) == true else { clog("unlock: phone isn't locked"); return }
+        let ready = PhoneOutput.unlockedSinceRestart(parts[1])
+        let token = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
         guard let phone = DispatchQueue.main.sync(execute: { unlockID }), let saved = UnlockStore.savedFingerprint(phone),
-              ready, UnlockStore.phoneFingerprint(s.serial) == saved else {
-            clog("unlock: no usable saved PIN (saved: \(DispatchQueue.main.sync { self.unlockSaved }), unlocked since restart: \(ready)); showing the keypad")
+              ready, token.count >= 32, UnlockStore.fingerprint(token) == saved else {
+            clog("unlock: no usable saved PIN (unlocked since restart: \(ready)); showing the keypad")
             showKeypad()
             return
         }
-        clog("unlock: asking for Touch ID")
 
+        // Ask for Touch ID, and meanwhile bring up the keypad (that reveals nothing).
+        clog("unlock: asking for Touch ID")
         let done = DispatchSemaphore(value: 0)
         var allowed = false
         let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone") { ok, _ in
             allowed = ok; done.signal()
         }
-        if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
-        guard allowed else { clog("unlock: Touch ID cancelled"); showKeypad(); return }
-        guard current(), UnlockStore.phoneFingerprint(s.serial) == saved, let pin = UnlockStore.load(phone) else {
-            clog("unlock: mirror changed or the saved PIN couldn't be read"); showKeypad(); return
-        }
-
-        showKeypad()
-        usleep(600_000)
-        // The PIN pad may not be up yet: face unlock can scan first. Look for it, swiping up (like a finger) if
-        // it hasn't appeared. A key sent before the keypad is up gets swallowed.
         let screen = PhoneOutput.screenSize(shell("wm size"))
-        var pad: (x: Double, y: Double, w: Double, h: Double)?
-        var passcodeUp = false
-        for attempt in 0 ..< 7 {
-            let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
-            if PhoneOutput.passcodeScreenUp(xml) { pad = PhoneOutput.customKeypad(xml); passcodeUp = true; break }
-            if let screen {   // swipe up right away: some phones (ColorOS while mirroring) keep the PIN pad behind it
-                let x = Int(screen.w / 2)
-                _ = shell("input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 180")
+        func prepare() -> (up: Bool, pad: (x: Double, y: Double, w: Double, h: Double)?) {
+            showKeypad()
+            for _ in 0 ..< 6 {
+                if let screen {   // some phones (ColorOS while mirroring) keep the PIN pad behind the lock screen
+                    let x = Int(screen.w / 2)
+                    _ = shell("input -d 0 swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 150")
+                }
+                usleep(350_000)
+                let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
+                if PhoneOutput.passcodeScreenUp(xml) { return (true, PhoneOutput.customKeypad(xml)) }
             }
-            usleep(700_000)
+            return (false, nil)
         }
+        var keypad = prepare()
+        var preparedAt = Date()
+        if done.wait(timeout: .now() + 60) == .timedOut { context.invalidate(); clog("unlock: Touch ID timed out"); return }
+        guard allowed else { clog("unlock: Touch ID cancelled"); return }
+        guard current(), UnlockStore.phoneFingerprint(serial) == saved, let pin = UnlockStore.load(phone) else {
+            clog("unlock: mirror changed or the saved PIN couldn't be read"); return
+        }
+        // The keypad may have closed while you took your time with Touch ID.
+        if !keypad.up || Date().timeIntervalSince(preparedAt) > 8 { keypad = prepare(); preparedAt = Date() }
         // Never spend the one attempt unless a PIN or password entry is actually on screen.
-        guard passcodeUp else { clog("unlock: the PIN pad didn't appear, nothing typed (saved PIN kept)"); return }
-        // Only type into the lock screen, never into an app that is showing.
+        guard keypad.up else { clog("unlock: the PIN pad didn't appear, nothing typed (saved PIN kept)"); return }
+        // Only type into the lock screen, never into an app that is showing (one round trip).
         func atLockScreen() -> Bool {
-            locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='")) && current()
+            let out = shell("dumpsys window policy | grep -E '^ *showing='; dumpsys window | grep -E 'mCurrentFocus=|mFocusedWindow='")
+            return PhoneOutput.lockScreenShowing(out) == true && PhoneOutput.lockScreenHasFocus(out) && current()
         }
-        clog("unlock: PIN pad \(pad == nil ? "standard or not found" : "custom (tapping)")")
         guard atLockScreen() else { clog("unlock: lock screen doesn't have focus, nothing typed"); return }
         // One attempt only: repeating a wrong PIN can lock the phone out or wipe it. From the first key on, the PIN
         // is kept only if the phone is seen to unlock, however this ends.
@@ -176,26 +172,26 @@ extension Companion {
                 }
             }
         }
-        // Enter it on the phone's own screen (display 0). Not through the mirror: on Android 15+ the mirror is a
-        // separate display whose copy of the lock screen drops all input (DROP_INPUT, SENSITIVE_FOR_PRIVACY).
-        // One `input` command per character; apps can't see other processes, only adb/root could.
-        for c in pin {
-            guard current() else { return }
-            if let pad, let d = Int(String(c)), let p = PhoneOutput.keypadCenter(d, in: pad) {
-                _ = shell("input -d 0 tap \(Int(p.x)) \(Int(p.y))")   // custom keypad (ColorOS): tap the digit
+        // On the phone's own screen (display 0), not through the mirror: on Android 15+ the mirror is a separate
+        // display whose copy of the lock screen drops all input. One command; apps can't see it, only adb/root could.
+        let keys = pin.map { c -> String in
+            if let pad = keypad.pad, let d = Int(String(c)), let p = PhoneOutput.keypadCenter(d, in: pad) {
+                return "input -d 0 tap \(Int(p.x)) \(Int(p.y))"            // custom keypad (ColorOS): tap the digit
             } else if let d = Int(String(c)) {
-                _ = shell("input -d 0 keyevent \(7 + d)")              // KEYCODE_0 ... KEYCODE_9
-            } else {
-                _ = shell("input -d 0 text \(PhoneOutput.shellQuote(String(c)))")
+                return "input -d 0 keyevent \(7 + d)"                      // KEYCODE_0 ... KEYCODE_9
             }
-            usleep(120_000)
+            return "input -d 0 text \(PhoneOutput.shellQuote(String(c)))"
         }
-        usleep(1_500_000)
-        // Some phones submit on the last digit; the others need Return. Never send it to an app.
-        if atLockScreen() { _ = shell("input -d 0 keyevent 66") }
-        for _ in 0 ..< 6 {
-            usleep(500_000)
-            if locked() == false { clog("phone unlocked from the Mac"); return }
+        _ = shell(keys.joined(separator: "; "))
+        // Some phones submit on the last digit; the others need Return (sent once, only to the lock screen).
+        var sentReturn = false
+        for i in 0 ..< 15 {
+            usleep(200_000)
+            if locked() == false {
+                clog(String(format: "phone unlocked from the Mac (%.1f s)", Date().timeIntervalSince(started)))
+                return
+            }
+            if i == 4 && !sentReturn, atLockScreen() { _ = shell("input -d 0 keyevent 66"); sentReturn = true }
         }
     }
 
