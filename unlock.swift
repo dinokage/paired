@@ -131,7 +131,20 @@ extension Companion {
         guard allowed, current(), UnlockStore.phoneFingerprint(s.serial) == saved, let pin = UnlockStore.load(phone) else { showKeypad(); return }
 
         showKeypad()
-        usleep(1_200_000)   // a key sent before the keypad is up gets swallowed
+        usleep(600_000)
+        // The PIN pad may not be up yet: face unlock can scan first. Look for it, swiping up (like a finger) if
+        // it hasn't appeared. A key sent before the keypad is up gets swallowed.
+        let screen = PhoneOutput.screenSize(shell("wm size"))
+        var pad: (x: Double, y: Double, w: Double, h: Double)?
+        for attempt in 0 ..< 7 {
+            let xml = shell("uiautomator dump /sdcard/.paired-kg.xml >/dev/null 2>&1; cat /sdcard/.paired-kg.xml; rm -f /sdcard/.paired-kg.xml")
+            if PhoneOutput.passcodeScreenUp(xml) { pad = PhoneOutput.customKeypad(xml); break }
+            if attempt >= 1, let screen {
+                let x = Int(screen.w / 2)
+                _ = shell("input swipe \(x) \(Int(screen.h * 0.85)) \(x) \(Int(screen.h * 0.35)) 180")
+            }
+            usleep(700_000)
+        }
         // Only type into the lock screen, never into an app that is showing.
         func atLockScreen() -> Bool {
             locked() == true && PhoneOutput.lockScreenHasFocus(shell("dumpsys window | grep -m1 mCurrentFocus")) && current()
@@ -150,8 +163,18 @@ extension Companion {
         }
         for c in pin {
             guard current() else { return }
-            DispatchQueue.main.sync { s.text(String(c)) }
-            usleep(80_000)
+            if let pad, let screen, let d = Int(String(c)), let p = PhoneOutput.keypadCenter(d, in: pad) {
+                // A custom keypad (ColorOS: realme / OPPO / OnePlus) ignores typed keys: tap the digit instead,
+                // through the mirror's touch channel.
+                DispatchQueue.main.sync {
+                    let v = CGPoint(x: p.x * s.size.width / screen.w, y: p.y * s.size.height / screen.h)
+                    s.touch(0, at: v, id: 1); s.touch(1, at: v, id: 1)
+                }
+                usleep(140_000)
+            } else {
+                DispatchQueue.main.sync { s.text(String(c)) }
+                usleep(80_000)
+            }
         }
         usleep(1_500_000)
         // Some phones submit on the last digit; the others need Return. Never send it to an app.

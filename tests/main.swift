@@ -72,5 +72,28 @@ check(PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 StatusBar}")
 check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=Window{1a2 u0 com.example/com.example.StatusBarActivity}"), "an app")
 check(!PhoneOutput.lockScreenHasFocus("  mCurrentFocus=null"), "nothing focused")
 
+// ColorOS (realme, Android 16): the PIN pad is one custom view; its bounds come from `uiautomator dump`.
+let colorOS = """
+<node index="0" text="" resource-id="com.android.systemui:id/oplusos_kgd_security_pin_six_view" class="android.widget.RelativeLayout" bounds="[0,0][1080,2400]" /><node index="3" text="" resource-id="com.android.systemui:id/pinColorNumericKeyboard" class="android.view.View" bounds="[168,1029][912,2007]" />
+"""
+if let pad = PhoneOutput.customKeypad(colorOS) {
+    check(pad.x == 168 && pad.y == 1029 && pad.w == 744 && pad.h == 978, "ColorOS keypad bounds")
+    let one = PhoneOutput.keypadCenter(1, in: pad)!, zero = PhoneOutput.keypadCenter(0, in: pad)!, nine = PhoneOutput.keypadCenter(9, in: pad)!
+    check(one.x == 292 && abs(one.y - 1151.25) < 0.01, "digit 1: top left")
+    check(nine.x == 788 && abs(nine.y - 1640.25) < 0.01, "digit 9: third row, right")
+    check(zero.x == 540 && abs(zero.y - 1884.75) < 0.01, "digit 0: bottom middle")
+} else { check(false, "ColorOS keypad found") }
+check(PhoneOutput.customKeypad("<node resource-id=\"com.android.systemui:id/key1\" bounds=\"[0,0][100,100]\" />") == nil,
+      "standard Android keypad (separate keys) isn't a custom one")
+check(PhoneOutput.customKeypad("") == nil, "no lock screen dump")
+check(PhoneOutput.passcodeScreenUp(colorOS), "ColorOS PIN screen up")
+check(PhoneOutput.passcodeScreenUp("<node resource-id=\"com.android.systemui:id/pinEntry\" />"), "standard PIN screen up")
+check(!PhoneOutput.passcodeScreenUp("<node content-desc=\"Scanning face\" /><node content-desc=\"Device locked\" />"),
+      "face unlock still scanning: no PIN pad yet")
+check(PhoneOutput.keypadCenter(10, in: (0, 0, 300, 400)) == nil, "not a digit")
+check(PhoneOutput.screenSize("Physical size: 1080x2400")! == (1080, 2400), "screen size")
+check(PhoneOutput.screenSize("Physical size: 1440x3200\nOverride size: 1080x2400")! == (1080, 2400), "override size wins")
+check(PhoneOutput.screenSize("") == nil, "no screen size")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

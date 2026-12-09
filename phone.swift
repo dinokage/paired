@@ -78,6 +78,44 @@ enum PhoneOutput {
         ["NotificationShade", "StatusBar", "Keyguard", "Bouncer"].contains { focus.contains(" \($0)}") }
     }
 
+    // `uiautomator dump` of the lock screen: the PIN pad when it's one custom view that ignores typed keys
+    // (realme / OPPO / OnePlus ColorOS: "pinColorNumericKeyboard"). Those must be tapped. nil: none showing.
+    static func customKeypad(_ xml: String) -> (x: Double, y: Double, w: Double, h: Double)? {
+        for node in xml.components(separatedBy: "<node ").dropFirst() {
+            guard let r = node.range(of: "resource-id=\"") else { continue }
+            let id = node[r.upperBound...].prefix { $0 != "\"" }.lowercased()
+            guard id.contains("numerickeyboard") || id.contains("pinkeyboard") || id.hasSuffix("/keypad"),
+                  let b = node.range(of: "bounds=\"[") else { continue }
+            let n = node[b.upperBound...].prefix { $0 != "\"" }
+                .replacingOccurrences(of: "][", with: ",").replacingOccurrences(of: "]", with: "")
+                .split(separator: ",").compactMap { Double($0) }
+            guard n.count == 4, n[2] > n[0], n[3] > n[1] else { continue }
+            return (n[0], n[1], n[2] - n[0], n[3] - n[1])
+        }
+        return nil
+    }
+
+    // `uiautomator dump`: is a PIN or password entry up (custom or standard keypad, or a password field)?
+    static func passcodeScreenUp(_ xml: String) -> Bool {
+        customKeypad(xml) != nil || ["/pinEntry\"", "/passwordEntry\"", "/key1\"", "pin_six_view", "pinColorNumericKeyboard"]
+            .contains { xml.contains($0) }
+    }
+
+    // Centre of a digit on a phone keypad: 1 2 3 / 4 5 6 / 7 8 9 / _ 0 _.
+    static func keypadCenter(_ digit: Int, in pad: (x: Double, y: Double, w: Double, h: Double)) -> (x: Double, y: Double)? {
+        guard (0 ... 9).contains(digit) else { return nil }
+        let (row, col) = digit == 0 ? (3, 1) : ((digit - 1) / 3, (digit - 1) % 3)
+        return (pad.x + pad.w / 3 * (Double(col) + 0.5), pad.y + pad.h / 4 * (Double(row) + 0.5))
+    }
+
+    // `wm size`: "Physical size: 1080x2400" (an "Override size" line, if any, comes after and wins).
+    static func screenSize(_ wm: String) -> (w: Double, h: Double)? {
+        guard let line = wm.split(separator: "\n").last(where: { $0.contains("size:") }),
+              let v = line.split(separator: ":").last?.trimmingCharacters(in: .whitespaces).split(separator: "x").compactMap({ Double($0) }),
+              v.count == 2 else { return nil }
+        return (v[0], v[1])
+    }
+
     // The phone refused a `content query` (MIUI does this for contacts).
     static func accessDenied(_ output: String) -> Bool {
         output.contains("SecurityException") || output.contains("Permission Denial")
