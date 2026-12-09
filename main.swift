@@ -3,6 +3,7 @@
 // borderless with rounded corners. Protocol: scrcpy doc/develop.md, matching server version.
 import SwiftUI
 import AppKit
+import Carbon
 import CryptoKit
 import AVFoundation
 import CoreMedia
@@ -1266,6 +1267,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         companion.app = self
         companion.start()
+        hotKeys.register(kVK_ANSI_U, 1) { [weak self] in self?.companion.unlockPhone() }   // ⌥⌘U anywhere
+        hotKeys.register(kVK_ANSI_L, 2) { [weak self] in self?.companion.lockPhone() }     // ⌥⌘L anywhere
+        hotKeys.register(kVK_ANSI_P, 3) { [weak self] in self?.openMirror() }              // ⌥⌘P anywhere
+        hotKeys.start()
         startClipboardSync()
         if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
             // First run: welcome and setup first, then the phone.
@@ -1530,6 +1535,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.invalidateShadow()
     }
 
+    let hotKeys = HotKeys()
     var openedOnConnect = false
 
     func reveal() {

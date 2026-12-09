@@ -125,5 +125,11 @@ check(PhoneOutput.callConnected(precise(-1, 1)) == true, "answered on the second
 check(PhoneOutput.callConnected(precise(0)) == nil, "no call")
 check(PhoneOutput.callConnected("    mCallState=2") == nil, "phone without precise state")
 
+check(PhoneOutput.failedAttempts("  FailedAttempts: {}") == 0, "no wrong attempts")
+check(PhoneOutput.failedAttempts("  FailedAttempts: {0=2}") == 2, "two wrong attempts")
+check(PhoneOutput.failedAttempts("  FailedAttempts: {10=1, 0=3}") == 3, "owner's count among other users")
+check(PhoneOutput.failedAttempts("  FailedAttempts: {10=1}") == 0, "only another user's attempts")
+check(PhoneOutput.failedAttempts("") == nil, "phone doesn't report attempts")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

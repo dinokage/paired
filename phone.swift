@@ -140,6 +140,18 @@ enum PhoneOutput {
         return (true, (n[0], n[1], n[2], n[3]))
     }
 
+    // `dumpsys lock_settings`: wrong PIN / password attempts for the owner (user 0) since the last unlock.
+    // "FailedAttempts: {}" is none; "{0=2}" is two. nil: this phone doesn't report it.
+    static func failedAttempts(_ dump: String) -> Int? {
+        guard let line = dump.split(separator: "\n").first(where: { $0.contains("FailedAttempts:") }),
+              let open = line.firstIndex(of: "{"), let close = line.lastIndex(of: "}"), open < close else { return nil }
+        for entry in line[line.index(after: open) ..< close].split(separator: ",") {
+            let kv = entry.split(separator: "=").map { $0.trimmingCharacters(in: .whitespaces) }
+            if kv.count == 2, kv[0] == "0" { return Int(kv[1]) ?? 0 }
+        }
+        return 0
+    }
+
     // Centre of a digit on a phone keypad: 1 2 3 / 4 5 6 / 7 8 9 / _ 0 _.
     static func keypadCenter(_ digit: Int, in pad: (x: Double, y: Double, w: Double, h: Double)) -> (x: Double, y: Double)? {
         guard (0 ... 9).contains(digit) else { return nil }

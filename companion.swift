@@ -47,6 +47,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var charging = false
     private(set) var serial: String?
     var unlocking = false
+    var unlockCancelled = false
     var link: Session?                 // background control link: clipboard + opening apps, no video
     private var linkStarting = false
     private let callAudioQueue = DispatchQueue(label: "callaudio", qos: .userInteractive)
@@ -1357,8 +1358,12 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
         }
         menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
-        menu.addItem(item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u"))
-        menu.addItem(item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready, key: "l"))
+        let unlockItem = item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u")
+        unlockItem.keyEquivalentModifierMask = [.command, .option]   // ⌥⌘U works from any app
+        menu.addItem(unlockItem)
+        let lockItem = item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready, key: "l")
+        lockItem.keyEquivalentModifierMask = [.command, .option]     // ⌥⌘L works from any app
+        menu.addItem(lockItem)
         menu.addItem(.separator())
         menu.addItem(section("Phone"))
         menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))

@@ -8,7 +8,7 @@ rm -rf "$APP"
 mkdir -p build/icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Apple silicon, runs on macOS 12 Monterey and later. (Without an explicit target the compiler would mark
 # the app for this Mac's own macOS version, and it wouldn't open on anything older.)
-swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift appicons.swift \
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift appicons.swift hotkeys.swift \
   -o "$APP/Contents/MacOS/Paired"
 swift icon.swift
 for s in 16 32 128 256 512; do

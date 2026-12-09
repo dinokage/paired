@@ -94,6 +94,7 @@ extension Companion {
     @objc func unlockPhone() {
         guard !unlocking, let serial = app?.session?.serial ?? serial else { return }
         unlocking = true
+        unlockCancelled = false
         let mirror = app?.session   // if the mirror is open, it must stay the same one (you haven't picked the phone up)
         DispatchQueue.global(qos: .userInitiated).async { self.unlock(serial: serial, mirror: mirror) }
     }
@@ -207,14 +208,25 @@ extension Companion {
                 && PhoneOutput.bouncerShowing(out) != false && current()   // nil: phone doesn't report it, rely on the rest
         }
         guard atLockScreen() else { clog("unlock: lock screen doesn't have focus, nothing typed"); return }
+        guard !DispatchQueue.main.sync(execute: { unlockCancelled }) else { clog("unlock: cancelled (phone locked from the Mac)"); return }
+        let failedBefore = PhoneOutput.failedAttempts(shell("dumpsys lock_settings | grep FailedAttempts"))
         // One attempt only: repeating a wrong PIN can lock the phone out or wipe it. From the first key on, the PIN
         // is kept only if the phone is seen to unlock, however this ends.
         defer {
             if locked() != false {
-                UnlockStore.delete(phone)
-                clog("unlock from the Mac failed: saved PIN removed")
-                DispatchQueue.main.async {
-                    self.unlockNotice("Phone didn't unlock", "Paired removed the saved PIN so it won't try again. Set it up again from the menu bar.")
+                // Only throw the PIN away if the phone actually counted a wrong attempt. If its count didn't move, the
+                // PIN never reached the keypad (e.g. it closed meanwhile): keep it. Phones that don't report a count:
+                // assume the worst, as before.
+                let failedAfter = PhoneOutput.failedAttempts(shell("dumpsys lock_settings | grep FailedAttempts"))
+                if let before = failedBefore, let after = failedAfter, after <= before {
+                    clog("unlock from the Mac didn't go through; the phone counted no wrong attempt, so the PIN is kept")
+                    DispatchQueue.main.async { self.unlockNotice("Phone didn't unlock", "Try again with ⌥⌘U.") }
+                } else {
+                    UnlockStore.delete(phone)
+                    clog("unlock from the Mac failed: saved PIN removed")
+                    DispatchQueue.main.async {
+                        self.unlockNotice("Phone didn't unlock", "Paired removed the saved PIN so it won't try again. Set it up again from the menu bar.")
+                    }
                 }
             }
         }
@@ -248,6 +260,7 @@ extension Companion {
 
     // ⌘L: like pressing the phone's power button, screen off and locked.
     @objc func lockPhone() {
+        unlockCancelled = true   // an unlock in progress stops before entering anything
         guard let s = app?.session ?? link else { return }
         DispatchQueue.main.async { s.key(223) }   // KEYCODE_SLEEP
         clog("phone locked from the Mac")
